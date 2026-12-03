@@ -147,20 +147,22 @@ Read from `kraft/docker-compose.yml`, `epc/docker-compose.yml` and
 | `proxy` | `krate-proxy` / `epc-proxy` | default | `KAFKA_UI_HTTP_PORT` (80), `KAFKA_UI_HTTPS_PORT` (443), plus Kafka broker ports (KRaft: 19092–19095; EPC: 9092–9093) | TLS from `certs/` for HTTPS; Nginx `stream {}` TCP passthrough for Kafka external ports. Forwards HTTP `/identity/realms/krate/` and `/identity/resources/` to Keycloak. Networks `kafka-network` and `identity`, with the fixed address `KRATE_IDENTITY_PROXY_IP` (172.29.250.10) on `identity` |
 | `keycloak-db` | Compose default (`<project>-keycloak-db-1`) | `sso` | none | PostgreSQL 17, TLS on, `pg_hba.conf` from `auth/keycloak/db-tls/`. Network `identity` only |
 | `keycloak` | Compose default (`<project>-keycloak-1`) | `sso` | none | HTTP 8080 and management 9000 stay inside the network. Networks `identity`, `identity-egress`, and `kafka-auth`; not on `kafka-network`. `KC_PROXY_TRUSTED_ADDRESSES` = the proxy address |
-| `idp-watch` | Compose default (`<project>-idp-watch-1`) | `sso` | none | Reachability watcher for enterprise IdP. Networks `identity` and `identity-egress`; read_only: true. Manages provider enabled state during outages |
+| `idp-watch` | Compose default (`<project>-idp-watch-1`) | `idp-watch` | none | Reachability watcher for enterprise IdP. Networks `identity` and `identity-egress`; read_only: true. Manages provider enabled state during outages |
 
 ### Services and published host ports: monitoring
 
 | Service | Published ports | Networks | Notes |
 | --- | --- | --- | --- |
 | `kafka-exporter` | none | cluster network, `monitoring` | Joins the cluster's network to reach brokers by name |
+| `kafka-security` | none | cluster network, `monitoring` | Probes external broker TLS listeners through `proxy` on port 9315 |
 | `node-exporter` | none | `monitoring` | `pid: host`; mounts `/proc`, `/sys`, `/` read-only |
 | `prometheus` | `PROM_BIND:PROM_PORT` (127.0.0.1:9090) | `monitoring`, `perses` | HTTP, no authentication; loopback only by default. `PROM_BIND=0.0.0.0` publishes it on every interface |
 | `loki` | `LOKI_BIND:LOKI_PORT` (127.0.0.1:3100) | `monitoring` | HTTP, no authentication; loopback only by default. `LOKI_BIND=0.0.0.0` publishes it on every interface |
+| `loki-gateway` | none | `monitoring` | Read-only nginx LogQL query proxy in front of `loki` |
 | `log-discovery` | none | none | Reads `/var/lib/docker/containers` read-only |
 | `fluent-bit` | none | `monitoring` | Reads `/var/lib/docker/containers` read-only |
-| `grafana` | `GRAFANA_PORT` (3000) | `monitoring` | HTTP, Grafana login |
-| `monitoring-init`, `perses-seed` | none | none / `perses` | One-shot renderers |
+| `grafana` | `GRAFANA_PORT` (3000) | cluster network, `monitoring` | HTTP, Grafana login or Krate realm OIDC |
+| `monitoring-init`, `idp-wait`, `perses-migrate`, `perses-seed` | none | none / `monitoring` / `perses` | One-shot renderers, IdP wait probe, and OIDC issuer migration |
 | `victorialogs` | none | `monitoring`, `perses` | |
 | `alertmanager` | none | `monitoring` | Listens on 9093 inside the network only |
 | `perses` | none | `perses` | Reached only through `perses-gateway` |
@@ -180,7 +182,7 @@ Phase 4; Perses (3443) uses the cluster certificate.
 
 | Network | Driver | Members |
 | --- | --- | --- |
-| `<project>_kafka-network` | bridge | brokers, `kafka-ui`, `proxy`; `kafka-exporter` from the monitoring project joins it as an external network. `keycloak` and `keycloak-db` are no longer on it |
+| `<project>_kafka-network` | bridge | brokers, `kafka-ui`, `proxy`; `kafka-exporter`, `kafka-security`, and `grafana` from the monitoring project join it as an external network. `keycloak` and `keycloak-db` are no longer on it |
 | `<project>_identity` | bridge, `internal: true`, subnet `KRATE_IDENTITY_SUBNET` (172.29.250.0/24), dynamic pool `KRATE_IDENTITY_IP_RANGE` (172.29.250.128/25) | `keycloak-db`, `keycloak`, `proxy` (fixed address `KRATE_IDENTITY_PROXY_IP`, 172.29.250.10, outside the dynamic pool so no other container can take it), `kafka-ui`, and `idp-watch`. Exactly these five (the preflight checks membership). No route to the host or outside; nothing from the monitoring project |
 | `<project>_identity-egress` | bridge | `keycloak` and `idp-watch`: their route out of the host for the Phase 3 enterprise identity provider and reachability health probes (an internal network has none) |
 | `<project>_kafka-auth` | bridge, `internal: true` | `keycloak` and all brokers (`kafka-\d+`). Connects brokers and Keycloak without exposing `keycloak-db` or crossing `kafka-network` (which is not internal). No route to the host or outside |
@@ -213,7 +215,7 @@ other network reaches it.
 | Volume | Project | Holds |
 | --- | --- | --- |
 | `kafka-92-data`..`kafka-95-data` | cluster (KRaft only) | broker logs |
-| `keycloak_db_data` | cluster | the Keycloak database: realms, users, clients, sessions |
+| `keycloak_db_data`, `idp_watch_state` | cluster | the Keycloak database (realms, users, clients, sessions) and `idp-watch` persisted state |
 | `prometheus_data`, `grafana_data`, `loki_data`, `fluent_bit_state`, `fluent_bit_sources`, `victorialogs_data`, `alertmanager_data`, `perses_data`, `perses_seed_state`, `perses_sync_state`, `perses_rendered`, `gateway_rendered`, `alertmanager_rendered`, `oauth2_proxy_rendered`, `perses_sync_rendered` | monitoring | metrics, logs, dashboards, rendered configuration |
 
 `./krate uninstall --purge` deletes the cluster project's volumes, including
@@ -230,7 +232,7 @@ survives purge.
 | `auth/ui/` (`local.yml`, generated `runtime.yml`) | `kafka-ui` at `/etc/krate/auth` | read-only |
 | `kafbat.yml` (EPC) | `kafka-ui` | read-only |
 | `auth/keycloak/krate-realm.json` | `keycloak` at `/opt/keycloak/data/import/` | read-only; regenerated from `.env` by every `identity up`; imported only when realm `krate` does not exist |
-| `auth/keycloak/pingfederate-idp.json` (from `auth configure <site.json>`) | not mounted | identity-provider plan; applied to the realm in Phase 3 |
+| `auth/keycloak/pingfederate-idp.json` (from `auth configure <site.json>`) | `idp-watch` at `/etc/krate/pingfederate-idp.json` (when `idp-watch` profile is active) | read-only; identity-provider plan applied to the realm in Phase 3 |
 | `auth/keycloak/truststores/` | `keycloak` at `/opt/keycloak/conf/truststores` | read-only; enterprise CA for PingFederate |
 | `auth/keycloak/db-tls/` (`ca.crt`, `ca.key`, `server.crt`, `server.key`, `pg_hba.conf`) | `keycloak-db` at `/run/krate-db-tls` | read-only; keys 600 |
 | `auth/keycloak/db-tls/ca.crt` | `keycloak` at `/opt/keycloak/conf/db-tls/ca.crt` | read-only |
@@ -544,7 +546,7 @@ Compose environment. This is also the non-terminal way to set the secret the fir
 time (`auth apply` asks for it on a terminal). See
 [dual-login.md](dual-login.md), "Rotating the PingFederate client secret".
 
-`./krate config set` accepts these four keys only while
+`./krate config set` accepts these six keys only while
 the database state is pristine; on any other state (`existing`, `unknown`) it
 stops, quotes the state line and points to `rotate`. Because that state comes
 from Docker, setting one of these keys needs a running Docker daemon.
@@ -552,9 +554,10 @@ from Docker, setting one of these keys needs a running Docker daemon.
 ### `./krate identity backup <file>`
 
 Writes an encrypted archive that holds `db.dump` (`pg_dump -Fc` from
-`keycloak-db`) and `identity.env` with exactly four keys:
-`KEYCLOAK_ADMIN_USER`, `KEYCLOAK_ADMIN_PASSWORD`, `KEYCLOAK_CLI_CLIENT_SECRET`
-and `KEYCLOAK_KAFBAT_CLIENT_SECRET`. The archive is encrypted with
+`keycloak-db`) and `identity.env` with exactly six keys:
+`KEYCLOAK_ADMIN_USER`, `KEYCLOAK_ADMIN_PASSWORD`, `KEYCLOAK_CLI_CLIENT_SECRET`,
+`KEYCLOAK_KAFBAT_CLIENT_SECRET`, `KEYCLOAK_IDP_WATCH_CLIENT_SECRET`
+and `KEYCLOAK_KAFBAT_KAFKA_CLIENT_SECRET`. The archive is encrypted with
 `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt` and then sealed with an
 HMAC-SHA256 tag whose key is derived from the same passphrase with a separate
 PBKDF2 salt (encrypt-then-MAC; `openssl enc` offers no authenticated mode).
@@ -780,7 +783,7 @@ database, or `identity up` stops with the hint `krate identity recover-admin`
 because realm `master` has no user `KEYCLOAK_ADMIN_USER`.
 
 Option A, restore: `./krate identity restore <backup>`. The archive carries
-the admin user, admin password and the two client secrets that were valid
+the admin user, admin password and the four client secrets that were valid
 when it was taken, and `restore` writes them back into `.env`.
 
 Option B, `./krate identity recover-admin`. It is an explicit operator action
@@ -826,7 +829,7 @@ socket (no password needed), so it works even when `.env` is wrong.
 With a backup: `./krate identity down` (if anything is running), then
 `./krate identity restore <backup>`. `restore` accepts the missing volume,
 starts `keycloak-db` with a fresh database, restores the dump into it, writes
-the four keys from the archive back into `.env`, starts `keycloak` and
+the six keys from the archive back into `.env`, starts `keycloak` and
 verifies the logins. The database password stays the current `.env` value,
 because the fresh database was initialised with it. Without a backup, every
 local user is gone; `./krate identity up` recreates the realm and the service

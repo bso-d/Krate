@@ -649,12 +649,20 @@
       const presetRadio = document.querySelector('input[name="wizard-preset"]:checked');
       const presetId = presetRadio ? presetRadio.value : "standalone";
       const fqdn = document.getElementById("wizard-input-fqdn")?.value.trim() || "";
+      const httpsPort = document.getElementById("wizard-input-https-port")?.value.trim() || "";
+      const httpPort = document.getElementById("wizard-input-http-port")?.value.trim() || "";
       const uiPass = document.getElementById("wizard-input-ui-pass")?.value || "";
       const overrides = {};
       if (fqdn) overrides.fqdn = fqdn;
+      if (httpsPort) overrides.KAFKA_UI_HTTPS_PORT = httpsPort;
+      if (httpPort) overrides.KAFKA_UI_HTTP_PORT = httpPort;
       if (uiPass) overrides.kafka_ui_password = uiPass;
 
       if (presetId === "ping_federate") {
+        const idpIssuer = document.getElementById("wizard-input-idp-issuer")?.value.trim() || "";
+        if (idpIssuer) overrides.idp_issuer = idpIssuer;
+        const idpClientId = document.getElementById("wizard-input-idp-client-id")?.value.trim() || "";
+        if (idpClientId) overrides.idp_client_id = idpClientId;
         const secret = document.getElementById("wizard-input-idp-client-secret")?.value;
         if (secret) overrides.ping_client_secret = secret;
         const adminGroup = document.getElementById("wizard-input-idp-admin-group")?.value.trim();
@@ -1179,6 +1187,14 @@
         } else if (finishedAction === "clear_images") {
           delete state.setupJobResults["load-images"];
         }
+        if (
+          finishedAction === "sso_orchestrate" ||
+          finishedAction.startsWith("sso-orchestrate-") ||
+          finishedAction === "auth_transition" ||
+          finishedAction === "auth_fallback"
+        ) {
+          updateSsoPipelineStages(finishedSucceeded ? "succeeded" : "failed");
+        }
         source.close();
         state.sseSource = null;
         state.activeJob = null;
@@ -1438,7 +1454,7 @@
       }
     }
     if (dom.stepInstallDesc) {
-      const dataDir = doctorData?.checks?.find((c) => c.name === "EPC Data Directory");
+      const dataDir = doctorData?.checks?.find((c) => c.name === "EPC Data Mount" || c.name === "EPC Data Directory");
       dom.stepInstallDesc.textContent = dataDir?.status === "error"
         ? "EPC data path missing: mount the data disk before Install; see the package guide"
         : statusData.is_package
@@ -1564,17 +1580,32 @@
       const mKcP = document.getElementById("rev-pass-keycloak");
       if (mKcP) mKcP.value = kcPass;
 
-      if (res.ui?.url && document.getElementById("rev-link-kafbat")) {
-        document.getElementById("rev-link-kafbat").href = res.ui.url;
-        document.getElementById("rev-link-kafbat").textContent = res.ui.url;
+      if (res.ui?.url) {
+        if (document.getElementById("rev-link-kafbat")) {
+          document.getElementById("rev-link-kafbat").href = res.ui.url;
+          document.getElementById("rev-link-kafbat").textContent = res.ui.url;
+        }
+        if (document.getElementById("cred-link-kafbat")) {
+          document.getElementById("cred-link-kafbat").href = res.ui.url;
+        }
       }
-      if (res.monitoring?.grafana_url && document.getElementById("rev-link-grafana")) {
-        document.getElementById("rev-link-grafana").href = res.monitoring.grafana_url;
-        document.getElementById("rev-link-grafana").textContent = res.monitoring.grafana_url;
+      if (res.monitoring?.grafana_url) {
+        if (document.getElementById("rev-link-grafana")) {
+          document.getElementById("rev-link-grafana").href = res.monitoring.grafana_url;
+          document.getElementById("rev-link-grafana").textContent = res.monitoring.grafana_url;
+        }
+        if (document.getElementById("cred-link-grafana")) {
+          document.getElementById("cred-link-grafana").href = res.monitoring.grafana_url;
+        }
       }
-      if (res.monitoring?.perses_url && document.getElementById("rev-link-perses")) {
-        document.getElementById("rev-link-perses").href = res.monitoring.perses_url;
-        document.getElementById("rev-link-perses").textContent = res.monitoring.perses_url;
+      if (res.monitoring?.perses_url) {
+        if (document.getElementById("rev-link-perses")) {
+          document.getElementById("rev-link-perses").href = res.monitoring.perses_url;
+          document.getElementById("rev-link-perses").textContent = res.monitoring.perses_url;
+        }
+        if (document.getElementById("cred-link-perses")) {
+          document.getElementById("cred-link-perses").href = res.monitoring.perses_url;
+        }
       }
       if (dom.btnCopyAllCreds) dom.btnCopyAllCreds.disabled = false;
       for (const btn of document.querySelectorAll(".btn-cred-copy")) {
@@ -1848,10 +1879,10 @@
       if (search && !name.includes(search) && !ports.includes(search)) {
         return false;
       }
-      if (activeFilter === "brokers") return name.includes("broker") || name.includes("kafka-");
-      if (activeFilter === "ui-proxy") return name.includes("ui") || name.includes("proxy");
-      if (activeFilter === "identity") return name.includes("keycloak") || name.includes("idp");
-      if (activeFilter === "monitoring") return name.includes("prometheus") || name.includes("grafana") || name.includes("perses") || name.includes("loki") || name.includes("exporter") || name.includes("alertmanager") || name.includes("fluent") || name.includes("victoria") || name.includes("discovery");
+      if (activeFilter === "brokers") return (name.includes("broker") || name.includes("kafka-")) && !name.includes("kafka-security") && !name.includes("kafka-exporter") && !name.includes("kafka-ui");
+      if (activeFilter === "ui-proxy") return (name.includes("ui") || name.includes("kafbat") || name.includes("proxy")) && !name.includes("oauth2-proxy");
+      if (activeFilter === "identity") return name.includes("keycloak") || (name.includes("idp") && !name.includes("idp-wait"));
+      if (activeFilter === "monitoring") return name.includes("prometheus") || name.includes("grafana") || name.includes("perses") || name.includes("loki") || name.includes("exporter") || name.includes("alertmanager") || name.includes("fluent") || name.includes("victoria") || name.includes("discovery") || name.includes("kafka-security") || name.includes("oauth2-proxy") || name.includes("monitoring-init") || name.includes("idp-wait");
       return true;
     });
 
@@ -1924,11 +1955,21 @@
           "prometheus",
           "grafana",
           "loki",
+          "loki-gateway",
+          "log-discovery",
+          "fluent-bit",
           "promtail",
           "alertmanager",
           "kafka-exporter",
+          "kafka-security",
           "node-exporter",
+          "monitoring-init",
+          "idp-wait",
+          "victorialogs",
+          "perses-migrate",
           "perses",
+          "perses-seed",
+          "perses-gateway",
           "oauth2-proxy",
           "perses-sync",
         ].includes(svcName);
@@ -3091,12 +3132,48 @@
     });
 
     // SSO actions
+    function updateSsoPipelineStages(status) {
+      if (dom.ssoPipelineStatus) {
+        if (status === "running") {
+          dom.ssoPipelineStatus.textContent = "Orchestrating...";
+          dom.ssoPipelineStatus.className = "badge badge-warning";
+        } else if (status === "succeeded") {
+          dom.ssoPipelineStatus.textContent = "Completed";
+          dom.ssoPipelineStatus.className = "badge badge-success";
+        } else if (status === "failed") {
+          dom.ssoPipelineStatus.textContent = "Failed";
+          dom.ssoPipelineStatus.className = "badge badge-danger";
+        } else {
+          dom.ssoPipelineStatus.textContent = "Ready to Execute";
+          dom.ssoPipelineStatus.className = "badge badge-neutral";
+        }
+      }
+      for (let i = 1; i <= 5; i++) {
+        const stageEl = document.getElementById(`sso-stage-${i}`);
+        const iconEl = document.getElementById(`stage-icon-${i}`);
+        if (stageEl) {
+          stageEl.className =
+            status === "succeeded"
+              ? "pipeline-stage completed"
+              : status === "failed"
+                ? "pipeline-stage error"
+                : status === "running"
+                  ? "pipeline-stage active"
+                  : "pipeline-stage";
+        }
+        if (iconEl) {
+          iconEl.textContent =
+            status === "succeeded" ? "✓" : status === "failed" ? "✗" : status === "running" ? "⋯" : "○";
+        }
+      }
+    }
+
     dom.btnRunSso?.addEventListener("click", async () => {
       const target = dom.selectSsoTarget.value;
       const mode = dom.selectSsoMode.value;
       try {
         showToast(`Starting SSO orchestration for ${target}...`, "info");
-        dom.ssoPipelineStatus.textContent = "Orchestrating...";
+        updateSsoPipelineStages("running");
         const res = await apiFetch("/api/v1/sso/orchestrate", {
           method: "POST",
           body: { target, mode },
@@ -3111,6 +3188,7 @@
         updateWorkspaceSelectorLock(true);
         connectJobStream(res.job_id);
       } catch (err) {
+        updateSsoPipelineStages("failed");
         showToast(`SSO orchestrator error: ${err.message}`, "danger");
       }
     });

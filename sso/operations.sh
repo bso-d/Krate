@@ -69,18 +69,25 @@ operation_lock() {
 
 operation_cleanup() {
   local self_pid="${BASHPID:-$$}"
-  kcadm_logout 2>/dev/null || true
-  if [[ -n "${IDENTITY_TMPDIR:-}" ]]; then
-    rm -rf "$IDENTITY_TMPDIR"
-    IDENTITY_TMPDIR=""
-  fi
-  # Only the top-level shell that acquired the lock removes .identity.lock and .operation.lock
+  # Only the top-level shell that acquired the lock removes .identity.lock, .operation.lock,
+  # IDENTITY_TMPDIR, and the kcadm session file.
   if [[ -n "${OPERATION_LOCK:-}" ]]; then
     local op_pid
     op_pid="$(cat "$OPERATION_LOCK/pid" 2>/dev/null || true)"
     if [[ "$op_pid" != "$self_pid" ]]; then
       return 0
     fi
+  elif [[ -n "${IDENTITY_LOCK:-}" ]]; then
+    local id_pid
+    id_pid="$(cat "$IDENTITY_LOCK/pid" 2>/dev/null || true)"
+    if [[ "$id_pid" != "$self_pid" ]]; then
+      return 0
+    fi
+  fi
+  kcadm_logout 2>/dev/null || true
+  if [[ -n "${IDENTITY_TMPDIR:-}" ]]; then
+    rm -rf "$IDENTITY_TMPDIR"
+    IDENTITY_TMPDIR=""
   fi
   if [[ -n "${IDENTITY_LOCK:-}" ]]; then
     local id_pid
@@ -517,12 +524,15 @@ _reconcile_config_service() {
     return 0
   fi
   if [[ "$proj" == "$mon_proj" ]]; then
-    local mon_cid
+    local mon_cid mon_any_cid
     mon_cid="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$svc" 2>/dev/null | head -1 || true)"
-    [[ -n "$mon_cid" ]] || return 0
     if [[ "$reason" == "auth_transition" ]]; then
-      cmd_monitor up >&2
+      mon_any_cid="$(docker ps -aq --filter "label=com.docker.compose.project=$proj" 2>/dev/null | head -1 || true)"
+      if [[ -n "$mon_cid" || -n "$mon_any_cid" || -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; then
+        cmd_monitor up >&2
+      fi
     else
+      [[ -n "$mon_cid" ]] || return 0
       monitor_compose up -d --pull never --no-build --no-deps "$svc" >&2
     fi
   else
@@ -535,7 +545,7 @@ _reconcile_config_service() {
       sync_truststore_env >&2 || true
     fi
     if [[ "$reason" == "auth_transition" && ( "$svc" == "kafka-ui" || "$svc" == "proxy" ) ]]; then
-      apply_auth >&2
+      ( set -eo pipefail; _orig_cmd_auth apply ) >&2
     elif [[ "$svc" == "keycloak" || "$svc" == "keycloak-db" ]]; then
       identity_compose up -d --pull never --no-build --no-deps "$svc" >&2
     else
@@ -563,9 +573,6 @@ _execute_staged_config_work() {
         if ! _ops_py config-exec-helper "${common_args[@]}" --action stage-rotation-input --key "$arg1" --out-file "$rot_in_file"; then
           rm -f "$rot_in_file"
           return 1
-        fi
-        if [[ "$(env_value "$arg1")" == "$(tr -d '\r\n' < "$rot_in_file")" && "$arg1" == "KEYCLOAK_DB_PASSWORD" ]]; then
-          set_env_file_value "$ENV_FILE" "$arg1" "pending-recovery-placeholder-0000"
         fi
         set +e
         rot_out="$(

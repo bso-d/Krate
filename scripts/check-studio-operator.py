@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Operator safety checks with local disposable Studio and TLS listeners."""
+import io
 import json
 import os
 import pwd
@@ -18,6 +19,7 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 STUDIO = [sys.executable, '-B', str(ROOT / 'ui/krate_ui.py'), '--workspace', str(ROOT / 'kraft')]
@@ -336,6 +338,365 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[3])), 5) as tcp:
                     finally:
                         server.shutdown()
                         worker.join(timeout=5)
+
+
+class StudioControlPlaneHardeningChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import ui.krate_ui as krate_ui_mod
+        cls.krate_ui = krate_ui_mod
+
+    def test_u8a_sg_docker_wrapping_for_config_client_and_lag(self):
+        from unittest.mock import patch
+
+        krate_ui = self.krate_ui
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / 'kraft'
+            ws.mkdir()
+            krate_bin = ws / 'krate'
+            krate_bin.write_text('#!/bin/sh\nexit 0\n')
+            krate_bin.chmod(0o755)
+            (ws / '.env').write_text('KAFKA_UI_USER=admin\n')
+
+            mgr = krate_ui.WorkspaceManager(str(ws))
+            col = krate_ui.StructuredDataCollector(mgr)
+            ctx = mgr.get_context()
+
+            # 1. run_config_operation wraps with sg docker when not direct_ok and sg_needed
+            with patch.object(krate_ui, 'check_docker_socket_permission', return_value=(False, True)), \
+                    patch.object(krate_ui.subprocess, 'run') as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess(
+                    ['sg'], 0, stdout=json.dumps({'state': 'planned'}), stderr=''
+                )
+                rc, out = col.run_config_operation('plan', {'target': '.env'}, context=ctx)
+                self.assertEqual(rc, 0)
+                self.assertEqual(out.get('state'), 'planned')
+                called_cmd = mock_run.call_args[0][0]
+                self.assertEqual(called_cmd[:3], ['sg', 'docker', '-c'])
+                self.assertIn('config plan --stdin --json', called_cmd[3])
+
+            # 2. run_kafka_client_cli wraps with sg docker when not direct_ok and sg_needed
+            with patch.object(krate_ui, 'check_docker_socket_permission', return_value=(False, True)), \
+                    patch.object(krate_ui.subprocess, 'run') as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess(['sg'], 0, stdout='{}', stderr='')
+                col.run_kafka_client_cli('status', ['--state', '/tmp/s.json'], context=ctx)
+                called_cmd = mock_run.call_args[0][0]
+                self.assertEqual(called_cmd[:3], ['sg', 'docker', '-c'])
+                self.assertIn('kafka client status --state /tmp/s.json', called_cmd[3])
+
+            # 3. get_lag wraps both docker ps and docker exec with sg docker and passes KAFKA_LOG4J_OPTS= & JAVA_TOOL_OPTIONS= (DEBT-C4)
+            with patch.object(col, 'get_config', return_value={'env': {}}), \
+                    patch.object(krate_ui, 'check_docker_socket_permission', return_value=(False, True)), \
+                    patch.object(krate_ui.subprocess, 'run') as mock_run:
+                mock_run.side_effect = [
+                    subprocess.CompletedProcess(['sg'], 0, stdout='krate-broker-92\tkrate-kraft\tkafka-92\n', stderr=''),
+                    subprocess.CompletedProcess(
+                        ['sg'], 0,
+                        stdout='GROUP TOPIC PARTITION CURRENT-OFFSET LOG-END-OFFSET LAG\ng1 t1 0 10 10 0\n',
+                        stderr='',
+                    ),
+                ]
+                lag = col.get_lag(context=ctx)
+                self.assertEqual(len(lag.get('groups', [])), 1)
+                self.assertEqual(mock_run.call_count, 2)
+                ps_cmd = mock_run.call_args_list[0][0][0]
+                exec_cmd = mock_run.call_args_list[1][0][0]
+                self.assertEqual(ps_cmd[:3], ['sg', 'docker', '-c'])
+                self.assertEqual(exec_cmd[:3], ['sg', 'docker', '-c'])
+                self.assertIn('KAFKA_LOG4J_OPTS=', exec_cmd[3])
+                self.assertIn('JAVA_TOOL_OPTIONS=', exec_cmd[3])
+
+    def test_u8a_and_u8b_config_and_preset_endpoints_enforce_mutation_lock_and_delegate_auth(self):
+        from unittest.mock import patch
+        import http.cookies
+
+        krate_ui = self.krate_ui
+        saved = {k: getattr(krate_ui.KrateUIHandler, k, None) for k in (
+            'session_store', 'workspace_mgr', 'job_supervisor', 'data_collector', 'bootstrap_token', 'static_dir'
+        )}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp) / 'kraft'
+                ws.mkdir()
+                auth_log = ws / 'auth-calls.log'
+                krate_bin = ws / 'krate'
+                krate_bin.write_text(
+                    '#!/usr/bin/env bash\n'
+                    'set -euo pipefail\n'
+                    'if [[ "${1:-}" == "config" ]]; then\n'
+                    '  cat >/dev/null || true\n'
+                    '  printf \'{"schema_version":1,"state":"succeeded","status":"ok","config_revision":"rev-1"}\\n\'\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'if [[ "${1:-}" == "auth" && "${2:-}" == "configure" ]]; then\n'
+                    f'  printf "%s\\n" "$*" >> "{auth_log}"\n'
+                    '  if [[ -n "${3:-}" && "${3:-}" != "--local" && -f "${3:-}" ]]; then\n'
+                    f'    cp "${{3}}" "{ws / "captured-site.json"}"\n'
+                    '  fi\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'exit 0\n'
+                )
+                krate_bin.chmod(0o755)
+                (ws / '.env').write_text('KAFKA_UI_USER=admin\n')
+
+                token = 'test-token-' + 'a' * 32
+                srv = krate_ui.KrateStudioServer(host='127.0.0.1', port=0, workspace_path=str(ws), bootstrap_token=token)
+                srv.httpd = HTTPServer(('127.0.0.1', 0), krate_ui.KrateUIHandler)
+                port = srv.httpd.server_address[1]
+                worker = threading.Thread(target=srv.httpd.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    conn = HTTPConnection('127.0.0.1', port, timeout=5)
+                    conn.request('POST', '/api/v1/auth/bootstrap', json.dumps({'token': token}),
+                                 {'Content-Type': 'application/json'})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    csrf = json.loads(resp.read())['csrf_token']
+                    cookie = http.cookies.SimpleCookie()
+                    cookie.load(resp.getheader('Set-Cookie', ''))
+                    sid = cookie[krate_ui.SESSION_COOKIE_NAME].value
+                    headers = {
+                        'Content-Type': 'application/json',
+                        'Cookie': f'{krate_ui.SESSION_COOKIE_NAME}={sid}',
+                        krate_ui.CSRF_HEADER_NAME: csrf,
+                    }
+
+                    # Active mutation blocks config/apply, config/draft, config/recover, and presets/apply with 409,
+                    # while read-only config/plan still succeeds (200).
+                    with patch.object(srv.workspace_mgr, 'has_active_mutation', return_value=(True, 'job-123')):
+                        for path, body in (
+                            ('/api/v1/config/apply', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}),
+                            ('/api/v1/config/draft', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}),
+                            ('/api/v1/config/recover', {}),
+                            ('/api/v1/presets/apply', {'preset_id': 'standalone'}),
+                        ):
+                            conn.request('POST', path, json.dumps(body), headers)
+                            r = conn.getresponse()
+                            r.read()
+                            self.assertEqual(r.status, 409, f'{path} must return 409 during active mutation')
+
+                        conn.request('POST', '/api/v1/config/plan', json.dumps({'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}), headers)
+                        r_plan = conn.getresponse()
+                        r_plan.read()
+                        self.assertEqual(r_plan.status, 200)
+
+                    # Presets apply for ping_federate delegates to krate auth configure with temporary site JSON
+                    conn.request(
+                        'POST',
+                        '/api/v1/presets/apply',
+                        json.dumps({
+                            'preset_id': 'ping_federate',
+                            'overrides': {
+                                'fqdn': 'krate.example.test',
+                                'KAFKA_UI_HTTPS_PORT': '8443',
+                                'KAFKA_UI_HTTP_PORT': '8080',
+                                'idp_issuer': 'https://ping.example.test',
+                                'idp_client_id': 'custom-client',
+                                'KEYCLOAK_ADMIN_GROUP': 'ADMINS_PF',
+                                'KEYCLOAK_VIEWER_GROUP': 'VIEWERS_PF',
+                            },
+                        }),
+                        headers,
+                    )
+                    r_pf = conn.getresponse()
+                    r_pf.read()
+                    self.assertEqual(r_pf.status, 200)
+                    self.assertTrue((ws / 'captured-site.json').is_file())
+                    site_doc = json.loads((ws / 'captured-site.json').read_text())
+                    self.assertEqual(site_doc['issuer'], 'https://ping.example.test')
+                    self.assertEqual(site_doc['public_url'], 'https://krate.example.test:8443/identity')
+                    self.assertEqual(site_doc['client_id'], 'custom-client')
+                    self.assertEqual(site_doc['admin_group'], 'ADMINS_PF')
+                    self.assertEqual(site_doc['viewer_group'], 'VIEWERS_PF')
+                    # Temporary site file must be cleaned up
+                    self.assertEqual(list(ws.glob('.krate-preset-site-*.json')), [])
+                    conn.close()
+                finally:
+                    srv.httpd.shutdown()
+                    srv.httpd.server_close()
+                    worker.join(timeout=5)
+        finally:
+            for k, v in saved.items():
+                setattr(krate_ui.KrateUIHandler, k, v)
+
+    def test_u8b_discovery_enforces_tls_verification_and_loads_workspace_truststore(self):
+        krate_ui = self.krate_ui
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = base / 'kraft'
+            trust_dir = ws / 'auth' / 'keycloak' / 'truststores'
+            trust_dir.mkdir(parents=True)
+            (ws / 'krate').write_text('#!/bin/sh\nexit 0\n')
+            (ws / 'krate').chmod(0o755)
+            cert, key = base / 'idp.crt', base / 'idp.key'
+            subprocess.run(
+                ['openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                 '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
+                 '-keyout', str(key), '-out', str(cert)],
+                check=True, stderr=subprocess.DEVNULL,
+            )
+
+            mgr = krate_ui.WorkspaceManager(str(ws))
+            ctx = mgr.get_context()
+            untrusted_ctx = krate_ui.KrateUIHandler._build_discovery_ssl_context(ctx)
+            self.assertEqual(untrusted_ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(untrusted_ctx.check_hostname)
+
+            class IdpHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                # noinspection PyPep8Naming
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'issuer': f'https://localhost:{server.server_port}'}).encode())
+
+            server = HTTPServer(('127.0.0.1', 0), IdpHandler)
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls.load_cert_chain(cert, key)
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                disc_url = f'https://localhost:{server.server_port}/.well-known/openid-configuration'
+                with self.assertRaises(Exception):
+                    urllib.request.urlopen(disc_url, context=untrusted_ctx, timeout=5)
+
+                shutil.copyfile(cert, trust_dir / 'enterprise-ca.pem')
+                trusted_ctx = krate_ui.KrateUIHandler._build_discovery_ssl_context(ctx)
+                with urllib.request.urlopen(disc_url, context=trusted_ctx, timeout=5) as resp:
+                    body = json.loads(resp.read().decode('utf-8'))
+                self.assertEqual(body['issuer'], f'https://localhost:{server.server_port}')
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join(timeout=5)
+
+    def test_u8c_remote_ssh_rejects_option_injection_and_passes_double_dash(self):
+        from unittest.mock import patch
+
+        krate_ui = self.krate_ui
+        for bad_host in ('', '   ', '-oProxyCommand=id', '--help', 'host with spaces', 'host;id', 'host\nname'):
+            with self.assertRaises(ValueError):
+                krate_ui.validate_ssh_host(bad_host)
+            with self.assertRaises(ValueError):
+                krate_ui.RemoteSSHBootstrapper.verify_host(bad_host, 22)
+
+        for bad_user in ('', '-oProxyCommand=id', '--user', 'user name', 'user;id', 'u' * 65):
+            with self.assertRaises(ValueError):
+                krate_ui.validate_ssh_user(bad_user)
+
+        for bad_port in (0, -1, 65536, 'bad', True):
+            with self.assertRaises(ValueError):
+                krate_ui.validate_ssh_port(bad_port)
+
+        with patch.object(krate_ui.subprocess, 'run') as mock_run:
+            mock_run.side_effect = [
+                subprocess.CompletedProcess(['ssh-keyscan'], 0, stdout='192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI\n', stderr=''),
+                subprocess.CompletedProcess(['ssh-keygen'], 0, stdout='256 SHA256:abc 192.0.2.10 (ED25519)\n', stderr=''),
+            ]
+            res = krate_ui.RemoteSSHBootstrapper.verify_host('192.0.2.10', 2222)
+            self.assertTrue(res['ok'])
+            keyscan_cmd = mock_run.call_args_list[0][0][0]
+            self.assertEqual(keyscan_cmd, ['ssh-keyscan', '-p', '2222', '--', '192.0.2.10'])
+
+        sup = krate_ui.JobSupervisor()
+        with self.assertRaises(ValueError):
+            krate_ui.RemoteSSHBootstrapper.connect_and_bootstrap(
+                sup, '-oProxyCommand=id', 22, 'root', None, None, 'key', True
+            )
+        with self.assertRaises(ValueError):
+            krate_ui.RemoteSSHBootstrapper.connect_and_bootstrap(
+                sup, '192.0.2.10', 22, '-oProxyCommand=id', None, None, 'key', True
+            )
+
+        with patch.object(krate_ui.subprocess, 'Popen') as mock_popen:
+            class FakeProc:
+                stdout = io.StringIO('')
+                stderr = io.StringIO('')
+
+                @staticmethod
+                def wait():
+                    return 0
+
+            mock_popen.return_value = FakeProc()
+            job = krate_ui.RemoteSSHBootstrapper.connect_and_bootstrap(
+                sup, '192.0.2.10', 2222, 'krateop', None, None, '192.0.2.10 ssh-ed25519 AAAA', True, 'krate status'
+            )
+            self.assertTrue(job._done_event.wait(5))
+            ssh_cmd = mock_popen.call_args[0][0]
+            self.assertEqual(ssh_cmd[-3:], ['--', 'krateop@192.0.2.10', 'krate status'])
+
+    def test_debt_c1_c2_c3_and_s1_5_s1_6_doctor_and_frontend_contracts(self):
+        from unittest.mock import patch
+
+        krate_ui = self.krate_ui
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / 'kraft'
+            certs_dir = ws / 'certs'
+            certs_dir.mkdir(parents=True)
+            (ws / 'krate').write_text('#!/bin/sh\nexit 0\n')
+            (ws / 'krate').chmod(0o755)
+            (ws / 'docker-compose.yml').write_text('services: {}\n')
+            (ws / '.env').write_text('KAFKA_IMAGE=apache/kafka:3.9.1@sha256:' + 'a' * 64 + '\n')
+
+            # DEBT-C3: corrupt/expired server.crt reports status="error"
+            (certs_dir / 'server.crt').write_text('not a valid certificate\n')
+            (certs_dir / 'server.key').write_text('not a valid key\n')
+
+            mgr = krate_ui.WorkspaceManager(str(ws))
+            col = krate_ui.StructuredDataCollector(mgr)
+
+            with patch.object(krate_ui, 'check_docker_socket_permission', return_value=(True, False)):
+                doc_bad = col.get_doctor()
+            checks_bad = {c['name']: c for c in doc_bad['checks']}
+            self.assertEqual(checks_bad['TLS Certificate']['status'], 'error')
+            self.assertIn('Offline Images', checks_bad)
+
+            # Valid certificate reports status="ok", and matching docker image inspect reports Offline Images status="ok" (DEBT-C2)
+            subprocess.run(
+                ['openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                 '-days', '2', '-subj', '/CN=localhost', '-keyout', str(certs_dir / 'server.key'),
+                 '-out', str(certs_dir / 'server.crt')],
+                check=True, stderr=subprocess.DEVNULL,
+            )
+            real_run = subprocess.run
+
+            def fake_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and cmd[:3] == ['docker', 'image', 'inspect']:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='sha256:' + 'b' * 64 + '\n', stderr='')
+                return real_run(cmd, *args, **kwargs)
+
+            with patch.object(krate_ui, 'check_docker_socket_permission', return_value=(True, False)), \
+                    patch.object(krate_ui.subprocess, 'run', side_effect=fake_run):
+                doc_ok = col.get_doctor()
+            checks_ok = {c['name']: c for c in doc_ok['checks']}
+            self.assertEqual(checks_ok['TLS Certificate']['status'], 'ok')
+            self.assertEqual(checks_ok['Offline Images']['status'], 'ok')
+
+        # Frontend & HTML contract checks (DEBT-C1, U-8b, S1-5, S1-6)
+        app_js = (ROOT / 'ui/static/app.js').read_text(encoding='utf-8')
+        index_html = (ROOT / 'ui/static/index.html').read_text(encoding='utf-8')
+
+        self.assertIn('c.name === "EPC Data Mount" || c.name === "EPC Data Directory"', app_js)
+        for wizard_field in ('KAFKA_UI_HTTPS_PORT', 'KAFKA_UI_HTTP_PORT', 'idp_issuer', 'idp_client_id'):
+            self.assertIn(f'overrides.{wizard_field}', app_js)
+        self.assertIn('!name.includes("kafka-security")', app_js)
+        for mon_svc in ('"kafka-security"', '"loki-gateway"', '"log-discovery"', '"fluent-bit"',
+                        '"monitoring-init"', '"idp-wait"', '"victorialogs"', '"perses-migrate"',
+                        '"perses-seed"', '"perses-gateway"', '"oauth2-proxy"'):
+            self.assertIn(mon_svc, app_js)
+        for cred_link in ('cred-link-kafbat', 'cred-link-grafana', 'cred-link-perses'):
+            self.assertIn(f'getElementById("{cred_link}")', app_js)
+        self.assertIn('updateSsoPipelineStages(', app_js)
+        for secret_opt in ('KEYCLOAK_KAFBAT_KAFKA_CLIENT_SECRET', 'PING_KEYCLOAK_CLIENT_SECRET'):
+            self.assertIn(f'<option value="{secret_opt}">{secret_opt}</option>', index_html)
 
 
 if __name__ == '__main__':

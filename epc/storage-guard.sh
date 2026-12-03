@@ -41,8 +41,10 @@ epc_storage_mount_row() {
     $5 == ENVIRON["KRATE_MOUNT_TARGET"] {
       count++
       for (i = 7; i <= NF; i++)
-        if ($i == "-" && i + 3 == NF)
+        if ($i == "-" && i + 3 <= NF) {
           row = $3 " " $4 " " $6 " " $(i+1) " " $(i+3)
+          break
+        }
     }
     END { if (count != 1 || row == "") exit 1; print row }
   ' "$table"

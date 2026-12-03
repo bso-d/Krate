@@ -2183,7 +2183,7 @@ def cmd_kafka_broker(args):
         return 0
     elif args.action == 'renew-tls':
         result = kafka_broker_auth.renew_kafka_tls(
-            args.env_file, args.edition, args.output_dir, args.ca_dir
+            args.env_file, args.edition, args.output_dir, args.ca_dir, args.trust_dir
         )
         sys.stdout.write(json.dumps(result) + '\n')
         return 0

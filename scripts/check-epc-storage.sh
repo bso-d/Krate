@@ -29,6 +29,7 @@ cat > "$fixture" <<'END'
 18 10 8:1 /stale/krate/broker-92 /bad-data rw - ext4 /dev/vda1 rw
 19 10 8:16 / /xfs rw - xfs /dev/vdb rw
 20 10 8:16 / /data\040disk rw - ext4 /dev/vdb rw
+23 10 8:16 / /dash-source rw,relatime shared:1 - ext4 /dev/mapper/vg-lv rw - trailing
 END
 run 'right mounted disk' /data / 8:16 pass
 run 'absent mount' /unmounted-data / 8:16 'exact mount'
@@ -43,6 +44,7 @@ run 'stacked mount' /stacked / 8:16 'exact mount'
 run 'stale root fallback' /bad-data /krate/broker-92 8:16 'expected device'
 run 'xfs compatible' /xfs / 8:16 pass
 run 'escaped mount path' '/data disk' / 8:16 pass
+run 'first separator stop' /dash-source / 8:16 pass
 
 epc_storage_no_child_mounts /var/lib/kafka/data "$fixture" no
 cat >> "$fixture" <<'END'
@@ -158,6 +160,29 @@ if bash "$restart_driver" old_path "$trace" --no-deps || [[ -s "$trace" ]]; then
 fi
 printf '%s\n' 'PASS EPC restart: Compose option cannot restart unverified brokers'
 
+restart_cli_driver="$working/restart-cli-driver.sh"
+{
+  cat <<'DRIVER'
+set -euo pipefail
+err() { printf '%s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+require_compose() { :; }
+require_compose_file() { :; }
+require_env() { :; }
+identity_lock_if_enabled() { :; }
+ensure_cert() { :; }
+info() { :; }
+ok() { :; }
+compose_cmd() { printf 'compose_cmd %s\n' "$*"; }
+DRIVER
+  sed -n '/^cmd_restart() {$/,/^}$/p' "$root/epc/krate"
+  printf '%s\n' 'cmd_restart "$@"'
+} > "$restart_cli_driver"
+if output="$(bash "$restart_cli_driver" proxy kafka-92 2>&1)" || [[ "$output" != *'Usage: krate restart [service]'* ]]; then
+  failure "cmd_restart accepted multiple service arguments: $output"
+fi
+printf '%s\n' 'PASS EPC restart: cmd_restart rejects multiple service arguments'
+
 # Fresh Studio processes can have umask 077. Verify the real host setup
 # routine creates traversable new paths without relaxing existing paths.
 permission_driver="$working/permission-driver.sh"
@@ -180,8 +205,8 @@ sudo() { "$@"; }
 stat() { printf '%s:%s\n' "$(id -u)" "$(id -g)"; }
 docker() { printf 'name=seccomp\n'; }
 bash() {
-  [[ "$1" == */storage-guard.sh && ( "$2" == anchor || "$2" == filesystem ) ]] || exit 2
-  printf '8:17\n'
+  [[ "$1" == */storage-guard.sh && ( "$2" == anchor || "$2" == filesystem || "$2" == no-child-mounts ) ]] || exit 2
+  [[ "$2" == no-child-mounts ]] || printf '8:17\n'
 }
 data_base="$1"
 SCRIPT_DIR=/fake ENV_FILE=/nonexistent
@@ -208,3 +233,35 @@ for rel, expected in (
         sys.exit(f'{rel}: expected {expected:04o}, got {mode:04o}')
 PY
 printf '%s\n' 'PASS EPC data: explicit fresh path modes under umask 077; keep existing modes'
+
+clear_driver="$working/clear-driver.sh"
+{
+  cat <<'DRIVER'
+set -euo pipefail
+ok() { printf 'OK: %s\n' "$*"; }
+epc_require_storage() { :; }
+env_value_file() {
+  case "$2" in KAFKA_DATA_DIR) printf '%s\n' "$data_base" ;; KAFKA_DATA_FS_UUID) printf 'uuid\n' ;; esac
+}
+sudo() { "$@"; }
+bash() {
+  [[ "$1" == */storage-guard.sh && ( "$2" == anchor || "$2" == filesystem || "$2" == no-child-mounts ) ]] || exit 2
+  [[ "$2" == no-child-mounts ]] || printf '8:17\n'
+}
+cd() {
+  if [[ "${1:-}" == -- && "${2:-}" == krate/broker-92 ]]; then
+    return 1
+  fi
+  builtin cd "$@"
+}
+data_base="$1"
+SCRIPT_DIR=/fake ENV_FILE=/nonexistent
+DRIVER
+  sed -n '/^epc_clear_data_dirs() ($/,/^)$/{p;}' "$root/epc/krate"
+  printf '%s\n' 'epc_clear_data_dirs'
+} > "$clear_driver"
+touch "$working/existing/krate/broker-92/segment.log" "$working/existing/krate/broker-93/segment.log"
+bash "$clear_driver" "$working/existing" >/dev/null
+[[ ! -e "$working/existing/krate/broker-92/segment.log" && ! -e "$working/existing/krate/broker-93/segment.log" ]] \
+  || failure 'epc_clear_data_dirs did not clear broker directories via fallback path'
+printf '%s\n' 'PASS EPC data: epc_clear_data_dirs fallback clears non-traversable broker dirs'

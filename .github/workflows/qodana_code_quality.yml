@@ -19,13 +19,13 @@ jobs:
       pull-requests: write
       checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.9'
 
@@ -35,12 +35,14 @@ jobs:
           pip install coverage
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           coverage run --source=scripts,sso scripts/check-offline.py
+          coverage run -a --source=scripts,sso scripts/check-source-rpm.py
+          coverage run -a --source=scripts,sso scripts/check-studio-operator.py
           coverage xml -o coverage.xml
           mkdir -p .qodana/code-coverage
           cp coverage.xml .qodana/code-coverage/
 
       - name: 'Qodana Scan'
-        uses: JetBrains/qodana-action@v2026.2
+        uses: JetBrains/qodana-action@13e3acbbaeb2cbfc37893b98e74594985edf42eb # v2026.2.4
         env:
           QODANA_TOKEN: ${{ secrets.QODANA_TOKEN }}
         with:

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -71,18 +72,39 @@ def check_target_allowed(url, allowed_authorities):
 
 
 def build_ssl_context(truststore_dir):
-    """Build SSLContext loading PEM and CRT certificates from truststores directory."""
+    """Build SSLContext loading PEM, CRT, and PKCS12 certificates from truststores directory."""
     ctx = ssl.create_default_context()
     path = Path(truststore_dir)
     certs_loaded = 0
     if path.is_dir():
         for cert_file in sorted(path.rglob('*')):
-            if cert_file.is_file() and cert_file.suffix.lower() in ('.pem', '.crt'):
+            if not cert_file.is_file():
+                continue
+            suffix = cert_file.suffix.lower()
+            if suffix in ('.pem', '.crt'):
                 try:
                     ctx.load_verify_locations(cafile=str(cert_file))
                     certs_loaded += 1
                 except Exception as exc:
                     sys.stderr.write(f'Warning: could not load cert {cert_file}: {exc}\n')
+            elif suffix in ('.p12', '.pfx', '.pkcs12'):
+                try:
+                    proc = subprocess.run(
+                        ['openssl', 'pkcs12', '-in', str(cert_file), '-nokeys', '-passin', 'pass:'],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and '-----BEGIN CERTIFICATE-----' in proc.stdout:
+                        ctx.load_verify_locations(cadata=proc.stdout)
+                        certs_loaded += 1
+                    else:
+                        ctx.load_verify_locations(cafile=str(cert_file))
+                        certs_loaded += 1
+                except Exception as exc:
+                    sys.stderr.write(f'Warning: could not load PKCS12 truststore {cert_file}: {exc}\n')
     return ctx, certs_loaded
 
 
@@ -480,6 +502,9 @@ class IdpWatcher:
 
     def execute_transition(self, target_state, target_enabled, reason):
         """Apply target enabled state to Keycloak provider representation."""
+        env_ping = os.environ.get('PING_KEYCLOAK_CLIENT_SECRET', '')
+        if env_ping:
+            self.ping_secret = env_ping
         if not self.watch_secret or not self.ping_secret:
             err = 'Cannot execute transition: KEYCLOAK_IDP_WATCH_CLIENT_SECRET or PING_KEYCLOAK_CLIENT_SECRET not set'
             sys.stderr.write(f"[idp-watch] {err}\n")
@@ -505,9 +530,11 @@ class IdpWatcher:
                 if live_enabled != target_enabled:
                     sys.stderr.write(f"[idp-watch] Warning: verification readback expected enabled={target_enabled}, got {live_enabled}\n")
                     self.reconciliation_pending = True
+                    self.persist_state()
             except Exception as e:
                 sys.stderr.write(f"[idp-watch] Warning: verification readback query error: {e}\n")
                 self.reconciliation_pending = True
+                self.persist_state()
 
             action_name = 'fallback' if target_enabled is False else 'recovery'
             log_journal_entry(self.state_dir, f'idp-watch {action_name}', 'ok',

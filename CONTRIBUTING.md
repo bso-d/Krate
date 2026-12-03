@@ -24,13 +24,16 @@ macOS, use `gmake` wherever these instructions say `make`.
 
 The main areas are:
 
-- `kraft/`: KRaft cluster configuration and CLI.
-- `epc/`: two-broker RHEL deployment and CLI.
+- `kraft/`: four-broker KRaft cluster configuration, Nginx stream/HTTPS proxies, and CLI.
+- `epc/`: two-broker RHEL 9 deployment, fail-closed `storage-guard.sh`, and CLI.
 - `zk/`: frozen ZooKeeper edition; preserve its documented compatibility.
-- `monitoring/`: shared observability configuration.
-- `docker/`: broker image definitions.
-- `sso/`: SSO activation helpers and operator guides.
-- `kafbat-ui/`: customized Kafbat UI build: shared login without SSO, or Keycloak SSO.
+- `monitoring/`: shared observability configuration (Prometheus, Alertmanager, Grafana, Perses, VictoriaLogs, Loki, Fluent Bit, and render/seed helpers).
+- `docker/`: broker image definitions (`release` and `debug` targets).
+- `sso/`: identity foundation (`identity.py`), dual-login (`configure-dual.py`), preflight/probes, automatic IdP fallback (`idp_watch.py`), Kafka broker OAuth/TLS (`kafka_broker_auth.py`), shared operations boundary (`operations.sh`, `operations.py`), and operator guides.
+- `kafka-oauth-client/`: Java 17 SASL/OAUTHBEARER callback and DCR secret auto-rotation client jar (`build.sh`).
+- `kafbat-ui/`: customized Kafbat UI v1.5.0 build (`krate/kafka-ui:1.5.0-sso.9`): shared login without SSO, or Keycloak SSO.
+- `ui/`: Krate Studio desktop/server control plane daemon (`ui/krate_ui.py`) and SPA (`ui/static/`).
+- `scripts/`: static validators (`check-offline.py`, `check-bundle.py`, `check-identity.py`, `check-epc-storage.sh`, `check-studio-operator.py`, `check-source-rpm.py`), source collector (`collect-sources.py`), and executable identity acceptance gate (`gate-identity.sh`, `scripts/gate/`).
 
 Use the [README](README.md) for local startup and bundle commands. Copy the
 appropriate `.env.template` to `.env` for local configuration; never commit
@@ -46,8 +49,12 @@ make check
 git diff --check
 ```
 
-`make check` validates CLI shell syntax, runs ShellCheck, and validates the
-Compose configurations. `make test` and `make validate` are aliases for the
+`make check` validates Bash syntax and Python 3.9 AST compatibility (`syntax`),
+runs ShellCheck (`lint`), verifies digest pinning and Compose configurations
+(`compose-check`), checks offline telemetry defaults (`offline-check`), and runs
+the EPC storage-guard, identity/SSO contract, Krate Studio operator, and Red Hat
+source-RPM verification suites (`identity-check`, `studio-operator-check`,
+`source-rpm-check`). `make test` and `make validate` are aliases for the
 same static checks; they do not prove that a cluster runs correctly.
 
 For behavior changes, also exercise the affected workflow on a disposable

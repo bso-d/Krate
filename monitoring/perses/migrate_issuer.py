@@ -103,6 +103,7 @@ def remove_managed_bindings(data):
 def write_marker(data, issuer):
     marker = data / ISSUER_MARKER
     temporary = marker.with_name(marker.name + '.tmp')
+    temporary.unlink(missing_ok=True)
     temporary.write_text(issuer + '\n')
     temporary.chmod(0o400)
     os.replace(temporary, marker)

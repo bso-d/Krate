@@ -338,11 +338,11 @@ class Reconciler:
             if self.fresh(key, name, role):
                 self.ledger.touch(key, entry)
                 return
-            # Record the user first: if anything below fails, the grant it may have
-            # left is still revoked by the group checks, the sweep and a restart.
+            # Record the user after apply: if confirmation fails, the grant it left
+            # is still revoked by the group checks, the sweep and a restart.
             self.verified.pop(key, None)
-            self.ledger.touch(key, entry)
             self.apply(name, subject, role)
+            self.ledger.touch(key, entry)
             self.confirm(name, role, user_token)
             self.verified[key] = (role, name, time.time())
 
@@ -540,6 +540,8 @@ class Guard:
             sys.stderr.write('perses-sync: revoking after a lost session failed: %r\n' % (exc,))
 
     def revoke_known(self, subject):
+        if not self.reconciler or self.settings['mode'] != 'native':
+            return
         key = subject_hash(self.settings['issuer'], subject)
         entry = self.reconciler.ledger.snapshot().get(key)
         if entry:
@@ -553,23 +555,29 @@ class Guard:
             if exc.status == 401:
                 self.revoke_token_holder(cookie_token(cookie))
             raise
-        role = role_for(groups, self.settings)
-        if role is None:
-            self.revoke_known(subject)
-            raise Denied(403, 'no Viewer or Admin group')
-        status, headers, data = self.perses.request(
-            'POST', '/api/auth/refresh', {'Cookie': cookie or '', 'Content-Type': 'application/json'}, body or b'{}')
-        if status != 200:
-            return status, [h for h in headers if h[0].lower() != 'set-cookie'], data
-        token = json.loads(data).get('access_token')
-        if not token:
-            raise Denied(403, 'refresh returned no access token')
-        name = self.reconciler.identity(token, subject)
-        if name is None:
-            # The Perses session is unusable (for example, its user was deleted in
-            # local mode): 401 becomes 400, so the UI signs in again.
-            raise Denied(401, 'refreshed token was not accepted')
-        self.reconciler.ensure(name, subject, role, token)
+        try:
+            role = role_for(groups, self.settings)
+            if role is None:
+                if self.reconciler and self.settings['mode'] == 'native':
+                    self.revoke_known(subject)
+                raise Denied(403, 'no Viewer or Admin group')
+            status, headers, data = self.perses.request(
+                'POST', '/api/auth/refresh', {'Cookie': cookie or '', 'Content-Type': 'application/json'}, body or b'{}')
+            if status != 200:
+                return status, [h for h in headers if h[0].lower() != 'set-cookie'] + [('Set-Cookie', c) for c in cookies], data
+            token = (json.loads(data) or {}).get('access_token')
+            if not token:
+                raise Denied(403, 'refresh returned no access token')
+            if self.reconciler and self.settings['mode'] == 'native':
+                name = self.reconciler.identity(token, subject)
+                if name is None:
+                    # The Perses session is unusable (for example, its user was deleted in
+                    # local mode): 401 becomes 400, so the UI signs in again.
+                    raise Denied(401, 'refreshed token was not accepted')
+                self.reconciler.ensure(name, subject, role, token)
+        except Denied as exc:
+            exc.cookies = cookies + exc.cookies
+            raise
         return status, headers + [('Set-Cookie', c) for c in cookies], data
 
 

@@ -127,7 +127,9 @@ def parse_env_text(text: str, strict: bool = False) -> Tuple[Dict[str, str], Lis
             if strict:
                 errors.append(f"Line {idx}: invalid variable name {key!r}")
             continue
-        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+        elif len(val) >= 2 and val[0] == "'" and val[-1] == "'":
             val = val[1:-1]
         if "\x00" in val or "\n" in val or "\r" in val:
             if strict:
@@ -551,10 +553,10 @@ def validate_key_value(
     if classification == "auth_mode":
         if value in ("master", "master.ini", "master.yml"):
             return f"Unsupported {key}={value!r}; master realm mode is not supported."
-        if key == "KAFKA_UI_AUTH_CONFIG" and value not in ("local.yml", "runtime.yml", "sso.yml"):
-            return f"Unsupported {key}={value!r}; supported modes are local.yml, runtime.yml, and sso.yml."
-        if key == "GRAFANA_AUTH_CONFIG" and value not in ("local.ini", "realm.ini", "sso.ini"):
-            return f"Unsupported {key}={value!r}; supported modes are local.ini, realm.ini, and sso.ini (master realm is unsupported)."
+        if key == "KAFKA_UI_AUTH_CONFIG" and value not in ("local.yml", "runtime.yml"):
+            return f"Unsupported {key}={value!r}; supported modes are local.yml and runtime.yml."
+        if key == "GRAFANA_AUTH_CONFIG" and value not in ("local.ini", "realm.ini"):
+            return f"Unsupported {key}={value!r}; supported modes are local.ini and realm.ini (master realm is unsupported)."
         if key == "PERSES_AUTH_MODE" and value not in ("local", "native", "gateway"):
             return f"Unsupported {key}={value!r}; supported modes are local, native, and gateway."
 
@@ -629,7 +631,7 @@ def affected_services_for_key(
         add(cluster_project, "keycloak", reason)
         if key == "KEYCLOAK_KAFBAT_CLIENT_SECRET" and effective_env.get("KAFKA_UI_AUTH_CONFIG") == "runtime.yml":
             add(cluster_project, "kafka-ui", reason)
-        elif key == "KEYCLOAK_IDP_WATCH_CLIENT_SECRET" and effective_env.get("IDP_WATCH_ENABLED") == "true":
+        elif key in ("KEYCLOAK_IDP_WATCH_CLIENT_SECRET", "PING_KEYCLOAK_CLIENT_SECRET") and effective_env.get("IDP_WATCH_ENABLED") == "true":
             add(cluster_project, "idp-watch", reason)
         return services
 
@@ -656,7 +658,8 @@ def affected_services_for_key(
         add(cluster_project, "proxy", "config_change")
         add(cluster_project, f"kafka-{broker_id}", "config_change")
     else:
-        for b in ("kafka-92", "kafka-93", "kafka-94", "kafka-95"):
+        brokers = ("kafka-92", "kafka-93") if cluster_project.endswith("-epc") else ("kafka-92", "kafka-93", "kafka-94", "kafka-95")
+        for b in brokers:
             add(cluster_project, b, "config_change")
 
     return services
@@ -1177,11 +1180,14 @@ def _cmd_config_exec_helper(args: argparse.Namespace) -> int:
             targets_rec = rec_data.get("targets") or {}
             cl_proj = ws["projects"]["cluster"]
             mn_proj = ws["projects"]["monitoring"]
-            if "kafbat" in targets_rec and targets_rec["kafbat"].get("status") != "succeeded":
-                if f"reconcile_{cl_proj}_kafka-ui" not in completed:
-                    sys.stdout.write(f"RECONCILE\t{cl_proj}\tkafka-ui\tauth_transition\n")
+            kafbat_failed = (
+                rec_data.get("step") in ("identity_up", "kafbat_configure", "kafbat_apply")
+                or ("kafbat" in targets_rec and targets_rec["kafbat"].get("status") != "succeeded")
+            )
+            if kafbat_failed and f"reconcile_{cl_proj}_kafka-ui" not in completed:
+                sys.stdout.write(f"RECONCILE\t{cl_proj}\tkafka-ui\tauth_transition\n")
             mon_failed = (
-                rec_data.get("step") == "monitor_up"
+                rec_data.get("step") in ("monitor_up", "grafana_realm_prep")
                 or ("grafana" in targets_rec and targets_rec["grafana"].get("status") != "succeeded")
                 or ("perses" in targets_rec and targets_rec["perses"].get("status") != "succeeded")
             )

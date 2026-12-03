@@ -493,6 +493,7 @@ def cmd_retire_user(api, login, email_suffix):
         raise OperationError('GET /api/users returned %d users with login %s' % (len(matches), login))
     user = matches[0]
     user_id = as_int(user['id'], 'user id')
+    original_email = user.get('email')
     new_email = retired_email(login, email_suffix)
 
     _, payload = api.request('PUT', '/api/users/%d' % user_id,
@@ -501,9 +502,18 @@ def cmd_retire_user(api, login, email_suffix):
         raise OperationError('PUT /api/users/%d did not confirm "User updated"; the e-mail change was '
                              'not applied (e-mail verification may be enabled on this Grafana)' % user_id)
 
-    _, payload = api.request('POST', '/api/admin/users/%d/disable' % user_id)
-    if not (isinstance(payload, dict) and payload.get('message') == 'User disabled'):
-        raise OperationError('POST /api/admin/users/%d/disable did not confirm "User disabled"' % user_id)
+    try:
+        _, payload = api.request('POST', '/api/admin/users/%d/disable' % user_id)
+        if not (isinstance(payload, dict) and payload.get('message') == 'User disabled'):
+            raise OperationError('POST /api/admin/users/%d/disable did not confirm "User disabled"' % user_id)
+    except Exception:
+        if isinstance(original_email, str) and original_email and original_email != new_email:
+            try:
+                api.request('PUT', '/api/users/%d' % user_id,
+                            {'email': original_email, 'login': login, 'name': user.get('name') or ''})
+            except Exception:
+                pass
+        raise
 
     print_json({'login': login, 'email': new_email, 'disabled': True})
 
