@@ -3570,6 +3570,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/v1/presets/apply":
             sync_slot_id: Optional[str] = None
             try:
+                body = self._read_json_body() or {}
                 acquired_slot, slot_or_holder = self.job_supervisor.acquire_sync_mutation("presets-apply")
                 if not acquired_slot:
                     self._send_json(
@@ -3582,7 +3583,6 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     return
                 sync_slot_id = slot_or_holder
 
-                body = self._read_json_body() or {}
                 preset_id = body.get("preset_id", "standalone")
                 expected_rev = body.get("expected_revision")
                 raw_overrides = body.get("overrides")
