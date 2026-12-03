@@ -751,7 +751,7 @@ AUTH_ARTIFACTS = ("ui/runtime.yml", "keycloak/pingfederate-idp.json")
 
 def extract_installed_idp_site(
     effective_dir: Optional[str],
-    env: Optional[Dict[str, str]] = None,
+    env: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """Extract source AD group mappings, truststore mode, and endpoints from an installed PingFederate plan."""
     if not effective_dir:
@@ -761,7 +761,16 @@ def extract_installed_idp_site(
     if not isinstance(plan, dict):
         return {}
 
-    env_map = env or {}
+    env_map: Dict[str, str] = {}
+    for src_name in (".env", ".env.template"):
+        src_path = os.path.join(effective_dir, src_name)
+        if os.path.isfile(src_path):
+            env_map = parse_env_file(src_path)
+            break
+    if isinstance(env, dict):
+        for env_k, env_v in env.items():
+            if env_v is not None:
+                env_map[str(env_k)] = str(env_v)
     realm_viewer = (env_map.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS").strip() or "KRATE_VIEWERS"
     realm_admin = (env_map.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS").strip() or "KRATE_ADMINS"
     try:
