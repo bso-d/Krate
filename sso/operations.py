@@ -12,6 +12,7 @@ import hmac
 import importlib.util
 import json
 import os
+from pathlib import Path
 import py_compile
 import re
 import shutil
@@ -589,6 +590,21 @@ def validate_key_value(
     return None
 
 
+EDITION_BROKERS: Dict[str, Tuple[str, ...]] = {
+    "epc": ("kafka-92", "kafka-93"),
+    "kraft": ("kafka-92", "kafka-93", "kafka-94", "kafka-95"),
+}
+
+
+def _brokers_for_edition(edition: Optional[str], cluster_project: str = "") -> Tuple[str, ...]:
+    norm = (edition or "").strip().lower()
+    if norm in EDITION_BROKERS:
+        return EDITION_BROKERS[norm]
+    if cluster_project.endswith("-epc"):
+        return EDITION_BROKERS["epc"]
+    return EDITION_BROKERS["kraft"]
+
+
 def affected_services_for_key(
     key: str,
     target: str,
@@ -597,6 +613,7 @@ def affected_services_for_key(
     effective_env: Dict[str, str],
     effective_mon_env: Dict[str, str],
     identity_state: str = "pristine",
+    edition: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     state_head = (identity_state or "pristine").split()[0]
     services: List[Dict[str, str]] = []
@@ -656,9 +673,11 @@ def affected_services_for_key(
     elif re.fullmatch(r"KAFKA_BROKER_\d+_PORT", key):
         broker_id = key.split("_")[2]
         add(cluster_project, "proxy", "config_change")
-        add(cluster_project, f"kafka-{broker_id}", "config_change")
+        broker_svc = f"kafka-{broker_id}"
+        if broker_svc in _brokers_for_edition(edition, cluster_project):
+            add(cluster_project, broker_svc, "config_change")
     else:
-        brokers = ("kafka-92", "kafka-93") if cluster_project.endswith("-epc") else ("kafka-92", "kafka-93", "kafka-94", "kafka-95")
+        brokers = _brokers_for_edition(edition, cluster_project)
         for b in brokers:
             add(cluster_project, b, "config_change")
 
@@ -730,6 +749,91 @@ def _save_applied_state(effective_dir: str, state: Dict[str, Any]) -> None:
 AUTH_ARTIFACTS = ("ui/runtime.yml", "keycloak/pingfederate-idp.json")
 
 
+def extract_installed_idp_site(
+    effective_dir: Optional[str],
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Extract source AD group mappings, truststore mode, and endpoints from an installed PingFederate plan."""
+    if not effective_dir:
+        return {}
+    plan_path = os.path.join(effective_dir, "auth", "keycloak", "pingfederate-idp.json")
+    plan = _read_json_file(plan_path)
+    if not isinstance(plan, dict):
+        return {}
+
+    env_map = env or {}
+    realm_viewer = (env_map.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS").strip() or "KRATE_VIEWERS"
+    realm_admin = (env_map.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS").strip() or "KRATE_ADMINS"
+    try:
+        import identity
+        realm_viewer, realm_admin = identity.group_names(env_map)
+    except Exception:
+        pass
+
+    out: Dict[str, Any] = {}
+    truststore = plan.get("truststore")
+    if truststore in ("local", "system"):
+        out["idp_truststore"] = truststore
+
+    providers = plan.get("identityProviders")
+    if isinstance(providers, list) and providers and isinstance(providers[0], dict):
+        cfg = providers[0].get("config")
+        if isinstance(cfg, dict):
+            if cfg.get("issuer"):
+                out["issuer"] = str(cfg["issuer"])
+            if cfg.get("clientId"):
+                out["client_id"] = str(cfg["clientId"])
+            if cfg.get("authorizationUrl"):
+                out["authorization_url"] = str(cfg["authorizationUrl"])
+            if cfg.get("tokenUrl"):
+                out["token_url"] = str(cfg["tokenUrl"])
+            if cfg.get("userInfoUrl"):
+                out["userinfo_url"] = str(cfg["userInfoUrl"])
+            if cfg.get("jwksUrl"):
+                out["jwks_url"] = str(cfg["jwksUrl"])
+            if cfg.get("filteredByClaim") == "true" and cfg.get("claimFilterName") and cfg.get("claimFilterValue"):
+                out["mfa_claim_name"] = str(cfg["claimFilterName"])
+                out["mfa_claim_value"] = str(cfg["claimFilterValue"])
+
+    if plan.get("mfa_not_asserted") is True:
+        out["mfa_not_asserted"] = True
+
+    mappers = plan.get("identityProviderMappers")
+    if isinstance(mappers, list):
+        parsed_claims: List[Tuple[str, str, str]] = []
+        for mapper in mappers:
+            if not isinstance(mapper, dict):
+                continue
+            m_cfg = mapper.get("config")
+            if not isinstance(m_cfg, dict):
+                continue
+            target_group = str(m_cfg.get("group") or "").strip()
+            raw_claims = m_cfg.get("claims")
+            if not isinstance(raw_claims, str):
+                continue
+            try:
+                claims_list = json.loads(raw_claims)
+            except ValueError:
+                continue
+            if isinstance(claims_list, list) and claims_list and isinstance(claims_list[0], dict):
+                c_key = str(claims_list[0].get("key") or "").strip()
+                c_val = str(claims_list[0].get("value") or "").strip()
+                if c_val:
+                    parsed_claims.append((target_group, c_key, c_val))
+                    if c_key and "groups_claim" not in out:
+                        out["groups_claim"] = c_key
+                    if target_group == "/" + realm_viewer:
+                        out["viewer_group"] = c_val
+                    elif target_group == "/" + realm_admin:
+                        out["admin_group"] = c_val
+        if "viewer_group" not in out and len(parsed_claims) >= 1:
+            out["viewer_group"] = parsed_claims[0][2]
+        if "admin_group" not in out and len(parsed_claims) >= 2:
+            out["admin_group"] = parsed_claims[1][2]
+
+    return out
+
+
 def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, str]) -> Dict[str, Any]:
     """Render a preset from candidate values before any live file is changed."""
     if not isinstance(preset, dict):
@@ -747,6 +851,7 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         return {"mode": mode, "write": {}, "remove": list(AUTH_ARTIFACTS)}
 
     import identity  # Loaded from the same packaged sso directory as this CLI helper.
+    import preflight
 
     clusters = identity.ui_cluster_names(ws["effective_dir"], candidate_env)
     if mode == "ping_federate":
@@ -754,6 +859,43 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         if not isinstance(site, dict):
             raise ValueError("PingFederate preset requires an IdP issuer and MFA stance to render current authentication plans")
         site = dict(site)
+        installed_idp = extract_installed_idp_site(ws.get("effective_dir"), candidate_env)
+        explicit_admin = bool(site.pop("_explicit_admin_group", False))
+        explicit_viewer = bool(site.pop("_explicit_viewer_group", False))
+        explicit_groups_claim = bool(site.pop("_explicit_groups_claim", False))
+        explicit_truststore = bool(site.pop("_explicit_truststore", False))
+
+        if "idp_admin_group" in site:
+            site["admin_group"] = site.pop("idp_admin_group")
+            explicit_admin = True
+        if "idp_viewer_group" in site:
+            site["viewer_group"] = site.pop("idp_viewer_group")
+            explicit_viewer = True
+
+        dest_admin = (candidate_env.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS").strip() or "KRATE_ADMINS"
+        dest_viewer = (candidate_env.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS").strip() or "KRATE_VIEWERS"
+        if installed_idp.get("admin_group") and not explicit_admin and (
+            not site.get("admin_group") or site.get("admin_group") == dest_admin
+        ):
+            site["admin_group"] = installed_idp["admin_group"]
+        if installed_idp.get("viewer_group") and not explicit_viewer and (
+            not site.get("viewer_group") or site.get("viewer_group") == dest_viewer
+        ):
+            site["viewer_group"] = installed_idp["viewer_group"]
+        if installed_idp.get("groups_claim") and not explicit_groups_claim and (
+            not site.get("groups_claim") or site.get("groups_claim") == "groups"
+        ):
+            site["groups_claim"] = installed_idp["groups_claim"]
+
+        if not site.get("idp_truststore"):
+            if site.get("truststore"):
+                site["idp_truststore"] = site.pop("truststore")
+                explicit_truststore = True
+            elif installed_idp.get("idp_truststore") in ("local", "system"):
+                site["idp_truststore"] = installed_idp["idp_truststore"]
+        else:
+            site.pop("truststore", None)
+
         site["clusters"] = clusters
         public_url = candidate_env.get("KEYCLOAK_PUBLIC_URL", "").rstrip("/")
         root_url = public_url[:-len("/identity")] if public_url.endswith("/identity") else public_url
@@ -769,6 +911,26 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         rendered = dual.configs(site, candidate_env)
         for name, data in rendered.items():
             identity.assert_redacted(json.dumps(data), candidate_env, name)
+
+        origin = identity.public_origin(candidate_env.get("KEYCLOAK_PUBLIC_URL"))
+        idp_plan = rendered.get("keycloak/pingfederate-idp.json") or {}
+        idp_cfg = ((idp_plan.get("identityProviders") or [{}])[0]).get("config") or {}
+        elsewhere = {
+            preflight.authority(idp_cfg[key])
+            for key in identity.BROKER_ENDPOINTS
+            if isinstance(idp_cfg.get(key), str)
+        } - {preflight.authority(origin)}
+        trust_mode = idp_plan.get("truststore", "local")
+        eff_path = Path(ws["effective_dir"])
+        enforce_local_ca = (
+            (eff_path / identity.TRUSTSTORES_DIR).exists()
+            or bool(installed_idp)
+            or explicit_truststore
+        )
+        preflight.validate_truststores(
+            eff_path,
+            required=bool(elsewhere) and trust_mode == "local" and enforce_local_ca,
+        )
         return {"mode": mode, "write": rendered, "remove": []}
 
     rendered_runtime = identity.runtime(identity.runtime_settings(candidate_env, clusters))
@@ -949,7 +1111,7 @@ def build_config_plan(
                 "error": str(exc),
                 "effective_dir": effective_dir,
             }
-        if state_head == "existing" and auth_artifacts["mode"] != "standalone":
+        if auth_artifacts["mode"] != "standalone":
             import identity
 
             realm_path = os.path.join(effective_dir, "auth", "keycloak", "krate-realm.json")
@@ -966,8 +1128,9 @@ def build_config_plan(
                     "error": str(exc),
                     "effective_dir": effective_dir,
                 }
-            if current_groups != candidate_groups or (
-                prior_realm and prior_realm.get("groups") != desired_realm.get("groups")
+            if state_head == "existing" and (
+                current_groups != candidate_groups
+                or (prior_realm and prior_realm.get("groups") != desired_realm.get("groups"))
             ):
                 return 1, {
                     "schema_version": SCHEMA_VERSION,
@@ -976,7 +1139,7 @@ def build_config_plan(
                     "error": "An existing Keycloak realm cannot rename its groups through a preset. Rename the groups in Keycloak first or keep the current group names.",
                     "effective_dir": effective_dir,
                 }
-            identity_up_required = prior_realm != desired_realm
+            identity_up_required = True
         merge_affected([
             {"project": cluster_project, "service": "kafka-ui", "reason": "auth_transition"},
             {"project": cluster_project, "service": "proxy", "reason": "auth_transition"},
@@ -1059,6 +1222,7 @@ def build_config_plan(
             effective_env=merged_env,
             effective_mon_env=merged_mon,
             identity_state=identity_state,
+            edition=ws.get("edition"),
         )
         merge_affected(svcs)
 
@@ -1131,6 +1295,8 @@ def _cmd_config_show(args: argparse.Namespace) -> int:
 
     effective_dir = ws.get("effective_dir")
     draft_data = _read_json_file(os.path.join(effective_dir, "auth", ".config-draft.json")) if effective_dir else None
+    parsed_env = parse_env_file(env_src)
+    idp_plan = extract_installed_idp_site(effective_dir, parsed_env)
 
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -1138,10 +1304,11 @@ def _cmd_config_show(args: argparse.Namespace) -> int:
         "runtime_kind": ws["runtime_kind"],
         "installation_id": ws["installation_id"],
         "config_revision": ws["config_revision"],
-        "env": parse_env_file(env_src),
+        "env": parsed_env,
         "monitoring_env": parse_env_file(mon_src),
         "raw_env": read_raw(env_src),
         "raw_monitoring_env": read_raw(mon_src),
+        "idp_plan": idp_plan or None,
         "has_draft": ws["has_draft"],
         "draft": draft_data,
         "pending_services": ws["pending_services"],
@@ -1629,6 +1796,7 @@ def _cmd_config_set(args: argparse.Namespace) -> int:
         effective_env=new_env,
         effective_mon_env=new_mon,
         identity_state=args.identity_state,
+        edition=ws.get("edition"),
     )
     pending_list = list(applied_state.get("pending_services") or [])
     for s in svcs:
@@ -1729,11 +1897,7 @@ def get_compose_inventory(ws: Dict[str, Any]) -> Dict[str, List[str]]:
 
     cluster_svcs = parse_compose_services(cluster_compose)
     if not cluster_svcs:
-        cluster_svcs = [
-            "kafka-92",
-            "kafka-93",
-            "kafka-94",
-            "kafka-95",
+        cluster_svcs = list(_brokers_for_edition(ws.get("edition"), ws["projects"]["cluster"])) + [
             "kafka-ui",
             "proxy",
             "keycloak-db",
@@ -1938,6 +2102,107 @@ def plan_auth_transition(
     }
 
 
+def compute_auth_transition_stages(outcome: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Map an auth-transition execution outcome to the 5 Studio SSO pipeline stages:
+      1: Discovery & Preflight (identity readiness & preflight validation)
+      2: Realm & Clients (Keycloak realm, client secrets, redirect URIs & mappers)
+      3: Dual Auth Provisioning (Kafbat runtime.yml / site.json plan generation)
+      4: Service Reconciliation (rolling reload of selected Kafbat/Grafana/Perses services)
+      5: Verification & Probe (OIDC token endpoint & fallback authentication probe)
+    Each stage status is one of: 'succeeded', 'failed', 'skipped', or 'pending' (uncompleted).
+    """
+    mode = str(outcome.get("mode") or "realm").strip().lower()
+    failed_step = str(outcome.get("failed_step") or "").strip()
+    g_prep = str(outcome.get("grafana_prep_action") or "not_applicable").strip()
+    targets_raw = outcome.get("targets")
+    targets: Dict[str, Any] = targets_raw if isinstance(targets_raw, dict) else {}
+
+    inc_kafbat = "kafbat" in targets
+    inc_grafana = "grafana" in targets
+    inc_perses = "perses" in targets
+
+    k_info = targets.get("kafbat") if isinstance(targets.get("kafbat"), dict) else {}
+    g_info = targets.get("grafana") if isinstance(targets.get("grafana"), dict) else {}
+    p_info = targets.get("perses") if isinstance(targets.get("perses"), dict) else {}
+
+    k_status = str(k_info.get("status") or "")
+    g_status = str(g_info.get("status") or "")
+    p_status = str(p_info.get("status") or "")
+
+    # Stage 1: Discovery & Preflight (runs only in realm mode)
+    if mode != "realm":
+        stage_1 = "skipped"
+    elif failed_step == "identity_up":
+        stage_1 = "failed"
+    else:
+        stage_1 = "succeeded"
+
+    # Stage 2: Realm & Clients (runs only in realm mode)
+    if mode != "realm":
+        stage_2 = "skipped"
+    elif failed_step == "identity_up":
+        stage_2 = "pending"
+    elif failed_step == "grafana_realm_prep":
+        stage_2 = "failed"
+    elif g_prep == "monitor_realm_executed":
+        stage_2 = "succeeded"
+    elif g_prep == "skipped_already_realm" and not inc_kafbat and not inc_perses:
+        stage_2 = "skipped"
+    elif failed_step == "kafbat_configure":
+        stage_2 = "pending"
+    elif failed_step in ("kafbat_apply", "monitor_up"):
+        stage_2 = "succeeded"
+    elif k_status == "succeeded" or g_status == "succeeded" or p_status == "succeeded":
+        stage_2 = "succeeded"
+    else:
+        stage_2 = "pending"
+
+    # Stage 3: Dual Auth Provisioning (runtime.yml / site.json for Kafbat in realm mode)
+    if mode != "realm" or not inc_kafbat:
+        stage_3 = "skipped"
+    elif failed_step == "identity_up":
+        stage_3 = "pending"
+    elif failed_step == "kafbat_configure":
+        stage_3 = "failed"
+    else:
+        stage_3 = "succeeded"
+
+    # Stage 4: Service Reconciliation (reconciling the selected application services)
+    if not (inc_kafbat or inc_grafana or inc_perses):
+        stage_4 = "skipped"
+    elif failed_step in ("identity_up", "kafbat_configure") or (
+        failed_step == "grafana_realm_prep" and k_status != "succeeded"
+    ):
+        stage_4 = "pending"
+    elif failed_step in ("kafbat_apply", "monitor_up"):
+        stage_4 = "failed"
+    elif (
+        (not inc_kafbat or k_status == "succeeded")
+        and (not inc_grafana or g_status == "succeeded")
+        and (not inc_perses or p_status == "succeeded")
+    ):
+        stage_4 = "succeeded"
+    else:
+        stage_4 = "pending"
+
+    # Stage 5: Verification & Probe (sso/probe.py runs only during Kafbat realm apply)
+    if mode != "realm" or not inc_kafbat:
+        stage_5 = "skipped"
+    elif k_status == "succeeded" and not failed_step:
+        stage_5 = "succeeded"
+    else:
+        stage_5 = "pending"
+
+    return {
+        "1": stage_1,
+        "2": stage_2,
+        "3": stage_3,
+        "4": stage_4,
+        "5": stage_5,
+    }
+
+
 def _cmd_auth_transition_helper(args: argparse.Namespace) -> int:
     ws = _resolve_ws_from_args(args)
     effective_dir = ws.get("effective_dir")
@@ -2018,6 +2283,8 @@ def _cmd_auth_transition_helper(args: argparse.Namespace) -> int:
         outcome["effective_dir"] = effective_dir
         outcome["installation_id"] = ws["installation_id"]
         outcome["config_revision"] = compute_config_revision(effective_dir, env_path, mon_env_path)
+        if not isinstance(outcome.get("stages"), dict):
+            outcome["stages"] = compute_auth_transition_stages(outcome)
         sys.stdout.write(json.dumps(outcome, indent=2) + "\n")
         return 0 if overall_state == "succeeded" else 1
 

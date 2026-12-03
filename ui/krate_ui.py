@@ -469,7 +469,7 @@ class WorkspaceManager:
         initial_path: Optional[str] = None,
         job_supervisor: Optional["JobSupervisor"] = None,
     ):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.job_supervisor: Optional["JobSupervisor"] = job_supervisor
         self._selected_source_dir = self._resolve_workspace(initial_path)
         self._active_context: OperationContext = self._resolve_context_for_path(self._selected_source_dir)
@@ -692,11 +692,6 @@ class WorkspaceManager:
         return results
 
     def switch_workspace(self, path: str) -> dict:
-        active_mut, active_id = self.has_active_mutation()
-        if active_mut:
-            raise WorkspaceSwitchConflictError(
-                f"Cannot switch workspace while a mutation operation is active ({active_id})"
-            )
         candidate = path.strip()
         abs_path = os.path.abspath(candidate)
         if not os.path.isdir(abs_path) and candidate in ("kraft", "epc"):
@@ -709,6 +704,11 @@ class WorkspaceManager:
         if not os.path.isdir(abs_path):
             raise ValueError(f"Directory does not exist: {path}")
         with self._lock:
+            active_mut, active_id = self.has_active_mutation()
+            if active_mut:
+                raise WorkspaceSwitchConflictError(
+                    f"Cannot switch workspace while a mutation operation is active ({active_id})"
+                )
             self._selected_source_dir = abs_path
             ctx = self._resolve_context_for_path(abs_path)
             self._active_context = ctx
@@ -869,6 +869,7 @@ class Job:
         self.ended_at = None
         self.logs = collections.deque(maxlen=RING_BUFFER_SIZE)
         self.ephemeral = {}  # Extracted one-time passwords or credentials
+        self.result: Optional[dict] = None  # Parsed structured JSON command result when available
         self._seq = 0
         self._lock = threading.Lock()
         self._subscribers = []  # List of queue.Queue
@@ -949,6 +950,7 @@ class Job:
             "is_mutation": self.is_mutation,
             "context": self.context.to_dict() if self.context else None,
             "ephemeral": self.consume_ephemeral() if consume_ephemeral else {},
+            "result": self.result,
             "log_lines_count": len(self.logs),
         }
 
@@ -999,18 +1001,25 @@ class JobSupervisor:
             pass
 
     def acquire_sync_mutation(self, label: str = "config") -> Tuple[bool, str]:
-        if self.workspace_mgr is not None:
-            has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
-            if has_mut:
-                return False, (lock_holder or "active")
-        acquired = self._mutation_lock.acquire(blocking=False)
-        if not acquired:
-            holder = self.get_active_mutation_job_id() or "active"
-            return False, holder
-        slot_id = f"sync-{label}-{uuid.uuid4().hex[:8]}"
-        with self._jobs_lock:
-            self._active_mutation_job_id = slot_id
-        return True, slot_id
+        ws_lock = getattr(self.workspace_mgr, "_lock", None) if self.workspace_mgr is not None else None
+        if ws_lock is not None:
+            ws_lock.acquire()
+        try:
+            if self.workspace_mgr is not None:
+                has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
+                if has_mut:
+                    return False, (lock_holder or "active")
+            acquired = self._mutation_lock.acquire(blocking=False)
+            if not acquired:
+                holder = self.get_active_mutation_job_id() or "active"
+                return False, holder
+            slot_id = f"sync-{label}-{uuid.uuid4().hex[:8]}"
+            with self._jobs_lock:
+                self._active_mutation_job_id = slot_id
+            return True, slot_id
+        finally:
+            if ws_lock is not None:
+                ws_lock.release()
 
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._jobs_lock:
@@ -1035,26 +1044,33 @@ class JobSupervisor:
         use_sg_docker: bool = False,
         context: Optional[OperationContext] = None,
     ) -> Job:
-        if context is None and self.workspace_mgr is not None:
-            context = self.workspace_mgr.get_context(cwd if cwd and os.path.isdir(cwd) else None)
         job_id = str(uuid.uuid4())
-        job = Job(job_id, action, is_mutation=is_mutation, context=context)
-
-        if is_mutation:
-            if self.workspace_mgr is not None:
-                has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
-                if has_mut:
-                    raise RuntimeError(f"Another mutation operation is active ({lock_holder}). Wait for it to finish.")
-            acquired = self._mutation_lock.acquire(blocking=False)
-            if not acquired:
+        ws_lock = getattr(self.workspace_mgr, "_lock", None) if self.workspace_mgr is not None else None
+        if ws_lock is not None:
+            ws_lock.acquire()
+        try:
+            if is_mutation:
+                if self.workspace_mgr is not None:
+                    has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
+                    if has_mut:
+                        raise RuntimeError(f"Another mutation operation is active ({lock_holder}). Wait for it to finish.")
+                acquired = self._mutation_lock.acquire(blocking=False)
+                if not acquired:
+                    with self._jobs_lock:
+                        active_id = self._active_mutation_job_id
+                    raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
                 with self._jobs_lock:
-                    active_id = self._active_mutation_job_id
-                raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
-            with self._jobs_lock:
-                self._active_mutation_job_id = job_id
+                    self._active_mutation_job_id = job_id
 
-        with self._jobs_lock:
-            self._jobs[job_id] = job
+            if context is None and self.workspace_mgr is not None:
+                context = self.workspace_mgr.get_context(cwd if cwd and os.path.isdir(cwd) else None)
+            job = Job(job_id, action, is_mutation=is_mutation, context=context)
+
+            with self._jobs_lock:
+                self._jobs[job_id] = job
+        finally:
+            if ws_lock is not None:
+                ws_lock.release()
 
         bound_cwd = cwd or (context.working_dir if context else os.getcwd())
         thread = threading.Thread(
@@ -1148,6 +1164,7 @@ class JobSupervisor:
                 # State machine for ephemeral one-time password extraction & log scrubbing
                 password_prompt_pending = False
                 pending_user = None
+                stdout_raw_lines: List[str] = []
 
                 def stream_reader(pipe, stream_name):
                     nonlocal password_prompt_pending, pending_user
@@ -1192,6 +1209,8 @@ class JobSupervisor:
                             )
                             continue
 
+                        if stream_name == "stdout":
+                            stdout_raw_lines.append(line)
                         job.add_log(stream_name, line)
                     pipe.close()
 
@@ -1203,6 +1222,16 @@ class JobSupervisor:
                 t_out.join()
                 t_err.join()
                 rc = proc.wait()
+
+                if stdout_raw_lines:
+                    joined_stdout = "\n".join(stdout_raw_lines).strip()
+                    if joined_stdout.startswith("{") and joined_stdout.endswith("}"):
+                        try:
+                            parsed_stdout = json.loads(joined_stdout)
+                            if isinstance(parsed_stdout, dict):
+                                job.result = parsed_stdout
+                        except Exception:
+                            pass
 
                 if rc == 0 and self.workspace_mgr is not None and (
                     job.action == "install"
@@ -2189,11 +2218,13 @@ class StructuredDataCollector:
             except Exception:
                 return ""
 
+        parsed_env = parse_env(env_source)
         return {
-            "env": parse_env(env_source),
+            "env": parsed_env,
             "monitoring_env": parse_env(mon_source),
             "raw_env": read_raw(env_source),
             "raw_monitoring_env": read_raw(mon_source),
+            "idp_plan": KrateUIHandler._extract_installed_idp_site(ctx.effective_dir, parsed_env) or None,
             "config_revision": ctx.config_revision,
             "effective_dir": ctx.effective_dir,
             "runtime_kind": ctx.runtime_kind,
@@ -3486,7 +3517,6 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         ):
             try:
                 body = self._read_json_body()
-                op_ctx = self.workspace_mgr.get_context()
                 if path.endswith("/plan"):
                     sub_op = "plan"
                 elif path.endswith("/draft"):
@@ -3515,6 +3545,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     sync_slot_id = slot_or_holder
 
                 try:
+                    op_ctx = self.workspace_mgr.get_context()
                     if sub_op == "recover":
                         rc, out = self.data_collector.run_config_operation("recover", context=op_ctx, timeout=900)
                         status_code = 200 if rc == 0 else 409
@@ -3603,10 +3634,15 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
 
                 host_info = self.data_collector.get_host_info(context=op_ctx)
                 detected_fqdn = host_info.get("fqdn") or host_info.get("primary_ip") or "localhost"
-                fqdn_val = str(overrides.get("fqdn") or detected_fqdn).strip() or "localhost"
+                fqdn_val = str(overrides.get("fqdn") or existing_env.get("KAFKA_UI_FQDN") or detected_fqdn).strip() or "localhost"
                 https_port = str(overrides.get("KAFKA_UI_HTTPS_PORT") or overrides.get("https_port") or "").strip()
                 http_port = str(overrides.get("KAFKA_UI_HTTP_PORT") or overrides.get("http_port") or "").strip()
-                public_authority = f"{fqdn_val}:{https_port}" if https_port and https_port != "443" else fqdn_val
+                effective_https_port = https_port or str(existing_env.get("KAFKA_UI_HTTPS_PORT") or "").strip()
+                public_authority = (
+                    f"{fqdn_val}:{effective_https_port}"
+                    if effective_https_port and effective_https_port != "443"
+                    else fqdn_val
+                )
                 public_url = f"https://{public_authority}/identity"
 
                 # Define standard preset maps
@@ -3847,7 +3883,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     stdin_data = json.dumps({
                         "target": target_mon,
                         "mode": "local",
-                        "include_kafbat": True,
+                        "include_kafbat": bool(params.get("include_kafbat", target_mon in ("kafbat", "both", "all"))),
                     }) + "\n"
 
                 elif action in ("auth_transition", "sso_orchestrate"):
@@ -4222,6 +4258,109 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         return ctx_ssl
 
     @staticmethod
+    def _extract_installed_idp_site(
+        effective_dir: Optional[str],
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if not effective_dir:
+            return {}
+        plan_path = os.path.join(effective_dir, "auth", "keycloak", "pingfederate-idp.json")
+        if not os.path.isfile(plan_path):
+            return {}
+        try:
+            with open(plan_path, "r", encoding="utf-8") as f:
+                plan = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(plan, dict):
+            return {}
+
+        env_map: Dict[str, str] = {}
+        for src_name in (".env", ".env.template"):
+            src_path = os.path.join(effective_dir, src_name)
+            if os.path.isfile(src_path):
+                try:
+                    with open(src_path, "r", encoding="utf-8", errors="replace") as ef:
+                        for raw_line in ef:
+                            line = raw_line.strip()
+                            if line and not line.startswith("#") and "=" in line:
+                                k, v = line.split("=", 1)
+                                env_map[k.strip()] = v.strip().strip("'\"")
+                    break
+                except OSError:
+                    pass
+        if isinstance(env, dict):
+            for k, v in env.items():
+                if v is not None:
+                    env_map[str(k)] = str(v)
+
+        realm_viewer = (env_map.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS").strip() or "KRATE_VIEWERS"
+        realm_admin = (env_map.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS").strip() or "KRATE_ADMINS"
+
+        out: Dict[str, Any] = {}
+        truststore = plan.get("truststore")
+        if truststore in ("local", "system"):
+            out["idp_truststore"] = truststore
+
+        providers = plan.get("identityProviders")
+        if isinstance(providers, list) and providers and isinstance(providers[0], dict):
+            cfg = providers[0].get("config")
+            if isinstance(cfg, dict):
+                if cfg.get("issuer"):
+                    out["issuer"] = str(cfg["issuer"])
+                if cfg.get("clientId"):
+                    out["client_id"] = str(cfg["clientId"])
+                if cfg.get("authorizationUrl"):
+                    out["authorization_url"] = str(cfg["authorizationUrl"])
+                if cfg.get("tokenUrl"):
+                    out["token_url"] = str(cfg["tokenUrl"])
+                if cfg.get("userInfoUrl"):
+                    out["userinfo_url"] = str(cfg["userInfoUrl"])
+                if cfg.get("jwksUrl"):
+                    out["jwks_url"] = str(cfg["jwksUrl"])
+                if cfg.get("filteredByClaim") == "true" and cfg.get("claimFilterName") and cfg.get("claimFilterValue"):
+                    out["mfa_claim_name"] = str(cfg["claimFilterName"])
+                    out["mfa_claim_value"] = str(cfg["claimFilterValue"])
+
+        if plan.get("mfa_not_asserted") is True:
+            out["mfa_not_asserted"] = True
+
+        mappers = plan.get("identityProviderMappers")
+        if isinstance(mappers, list):
+            parsed_claims: List[Tuple[str, str, str]] = []
+            for mapper in mappers:
+                if not isinstance(mapper, dict):
+                    continue
+                m_cfg = mapper.get("config")
+                if not isinstance(m_cfg, dict):
+                    continue
+                target_group = str(m_cfg.get("group") or "").strip()
+                raw_claims = m_cfg.get("claims")
+                if not isinstance(raw_claims, str):
+                    continue
+                try:
+                    claims_list = json.loads(raw_claims)
+                except ValueError:
+                    continue
+                if isinstance(claims_list, list) and claims_list and isinstance(claims_list[0], dict):
+                    c_key = str(claims_list[0].get("key") or "").strip()
+                    c_val = str(claims_list[0].get("value") or "").strip()
+                    if c_val:
+                        parsed_claims.append((target_group, c_key, c_val))
+                        if c_key and "groups_claim" not in out:
+                            out["groups_claim"] = c_key
+                        if target_group == "/" + realm_viewer:
+                            out["viewer_group"] = c_val
+                        elif target_group == "/" + realm_admin:
+                            out["admin_group"] = c_val
+            if "viewer_group" not in out and len(parsed_claims) >= 1:
+                out["viewer_group"] = parsed_claims[0][2]
+            if "admin_group" not in out and len(parsed_claims) >= 2:
+                out["admin_group"] = parsed_claims[1][2]
+
+        return out
+
+    @staticmethod
     def _build_preset_auth_request(
         preset_id: str,
         entries: Dict[str, Any],
@@ -4247,13 +4386,21 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         if mode != "ping_federate":
             return None, {"mode": mode}
 
-        idp_issuer = str(overrides.get("idp_issuer") or "").strip()
+        installed_idp = KrateUIHandler._extract_installed_idp_site(op_ctx.effective_dir, entries)
+
+        idp_issuer = str(overrides.get("idp_issuer") or installed_idp.get("issuer") or "").strip()
         if not idp_issuer:
             return "PingFederate preset requires an IdP Issuer URL (idp_issuer).", None
 
         claim_name = overrides.get("mfa_claim_name")
         claim_value = overrides.get("mfa_claim_value")
         mfa_not_asserted = overrides.get("mfa_not_asserted")
+        if claim_name is None and claim_value is None and mfa_not_asserted is None and installed_idp:
+            if installed_idp.get("mfa_claim_name") and installed_idp.get("mfa_claim_value"):
+                claim_name = installed_idp["mfa_claim_name"]
+                claim_value = installed_idp["mfa_claim_value"]
+            elif installed_idp.get("mfa_not_asserted") is True:
+                mfa_not_asserted = True
         claim_name_text = claim_name.strip() if isinstance(claim_name, str) else ""
         claim_value_text = claim_value.strip() if isinstance(claim_value, str) else ""
         has_name = bool(claim_name_text)
@@ -4265,22 +4412,103 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         if not has_name and mfa_not_asserted is not True:
             return "Choose an explicit MFA stance: claim name and value, or MFA enforced at PingFederate.", None
 
+        raw_truststore = (
+            overrides.get("idp_truststore")
+            if "idp_truststore" in overrides
+            else overrides.get("truststore")
+        )
+        explicit_truststore = raw_truststore is not None and str(raw_truststore).strip() != ""
+        truststore_val: Optional[str] = None
+        if explicit_truststore:
+            truststore_val = str(raw_truststore).strip().lower()
+            if truststore_val not in ("local", "system"):
+                return (
+                    "idp_truststore must be local (CA file in auth/keycloak/truststores) or system (JVM default truststore).",
+                    None,
+                )
+        elif installed_idp.get("idp_truststore") in ("local", "system"):
+            truststore_val = installed_idp["idp_truststore"]
+
+        raw_admin = overrides.get("idp_admin_group") or overrides.get("ad_admin_group") or overrides.get("admin_group")
+        explicit_admin = isinstance(raw_admin, str) and bool(raw_admin.strip())
+        if explicit_admin:
+            admin_group_val = raw_admin.strip()
+        elif installed_idp.get("admin_group"):
+            admin_group_val = str(installed_idp["admin_group"])
+        else:
+            admin_group_val = str(entries.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS")
+
+        raw_viewer = overrides.get("idp_viewer_group") or overrides.get("ad_viewer_group") or overrides.get("viewer_group")
+        explicit_viewer = isinstance(raw_viewer, str) and bool(raw_viewer.strip())
+        if explicit_viewer:
+            viewer_group_val = raw_viewer.strip()
+        elif installed_idp.get("viewer_group"):
+            viewer_group_val = str(installed_idp["viewer_group"])
+        else:
+            viewer_group_val = str(entries.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS")
+
+        raw_groups_claim = overrides.get("groups_claim")
+        explicit_groups_claim = isinstance(raw_groups_claim, str) and bool(raw_groups_claim.strip())
+        if explicit_groups_claim:
+            groups_claim_val = raw_groups_claim.strip()
+        elif installed_idp.get("groups_claim"):
+            groups_claim_val = str(installed_idp["groups_claim"])
+        else:
+            groups_claim_val = "groups"
+
         raw_pub = str(entries.get("KEYCLOAK_PUBLIC_URL") or "").strip().rstrip("/")
         root_pub = raw_pub[:-len("/identity")] if raw_pub.endswith("/identity") else raw_pub
         issuer_base = idp_issuer.rstrip("/")
+        same_issuer = (
+            bool(installed_idp.get("issuer"))
+            and str(installed_idp["issuer"]).strip().rstrip("/") == issuer_base
+        )
         site: Dict[str, Any] = {
             "issuer": idp_issuer,
             "public_url": root_pub,
-            "client_id": str(overrides.get("idp_client_id") or "krate-keycloak").strip() or "krate-keycloak",
-            "viewer_group": str(entries.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS"),
-            "admin_group": str(entries.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS"),
-            "groups_claim": str(overrides.get("groups_claim") or "groups"),
+            "client_id": (
+                str(overrides.get("idp_client_id") or installed_idp.get("client_id") or "krate-keycloak").strip()
+                or "krate-keycloak"
+            ),
+            "viewer_group": viewer_group_val,
+            "admin_group": admin_group_val,
+            "groups_claim": groups_claim_val,
             "scopes": ["openid", "profile", "email"],
-            "authorization_url": str(overrides.get("authorization_url") or overrides.get("authorization_endpoint") or f"{issuer_base}/as/authorization.oauth2"),
-            "token_url": str(overrides.get("token_url") or overrides.get("token_endpoint") or f"{issuer_base}/as/token.oauth2"),
-            "userinfo_url": str(overrides.get("userinfo_url") or overrides.get("userinfo_endpoint") or f"{issuer_base}/idp/userinfo.openid"),
-            "jwks_url": str(overrides.get("jwks_url") or overrides.get("jwks_uri") or f"{issuer_base}/pf/JWKS"),
+            "authorization_url": str(
+                overrides.get("authorization_url")
+                or overrides.get("authorization_endpoint")
+                or (installed_idp.get("authorization_url") if same_issuer else None)
+                or f"{issuer_base}/as/authorization.oauth2"
+            ),
+            "token_url": str(
+                overrides.get("token_url")
+                or overrides.get("token_endpoint")
+                or (installed_idp.get("token_url") if same_issuer else None)
+                or f"{issuer_base}/as/token.oauth2"
+            ),
+            "userinfo_url": str(
+                overrides.get("userinfo_url")
+                or overrides.get("userinfo_endpoint")
+                or (installed_idp.get("userinfo_url") if same_issuer else None)
+                or f"{issuer_base}/idp/userinfo.openid"
+            ),
+            "jwks_url": str(
+                overrides.get("jwks_url")
+                or overrides.get("jwks_uri")
+                or (installed_idp.get("jwks_url") if same_issuer else None)
+                or f"{issuer_base}/pf/JWKS"
+            ),
         }
+        if explicit_admin:
+            site["_explicit_admin_group"] = True
+        if explicit_viewer:
+            site["_explicit_viewer_group"] = True
+        if explicit_groups_claim:
+            site["_explicit_groups_claim"] = True
+        if explicit_truststore:
+            site["_explicit_truststore"] = True
+        if truststore_val is not None:
+            site["idp_truststore"] = truststore_val
         if has_name:
             site["mfa_claim_name"] = claim_name_text
             site["mfa_claim_value"] = claim_value_text
@@ -4346,6 +4574,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                             "status": job.status,
                             "exit_code": job.exit_code,
                             "ephemeral": job.consume_ephemeral(),
+                            "result": job.result,
                         })
                         done_msg = f"event: done\ndata: {done_payload}\n\n"
                         try:

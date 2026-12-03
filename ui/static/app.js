@@ -600,12 +600,33 @@
       try {
         const config = await apiGet("/api/v1/config");
         const current = config?.env || {};
+        const idpPlan = config?.idp_plan || null;
+        state.wizardInstalledIdpPlan = idpPlan;
         const adminGroup = document.getElementById("wizard-input-idp-admin-group");
         const viewerGroup = document.getElementById("wizard-input-idp-viewer-group");
+        const trustSelect = document.getElementById("wizard-select-idp-truststore");
+        const issuerInput = document.getElementById("wizard-input-idp-issuer");
+        const clientIdInput = document.getElementById("wizard-input-idp-client-id");
+        const mfaClaimNameInput = document.getElementById("wizard-input-idp-mfa-claim-name");
+        const mfaClaimValInput = document.getElementById("wizard-input-idp-mfa-claim-value");
         const fqdnInput = document.getElementById("wizard-input-fqdn");
-        if (adminGroup) adminGroup.value = current.KEYCLOAK_ADMIN_GROUP || "KRATE_ADMINS";
-        if (viewerGroup) viewerGroup.value = current.KEYCLOAK_VIEWER_GROUP || "KRATE_VIEWERS";
+        const httpsPortInput = document.getElementById("wizard-input-https-port");
+        if (adminGroup) adminGroup.value = idpPlan?.admin_group || current.KEYCLOAK_ADMIN_GROUP || "KRATE_ADMINS";
+        if (viewerGroup) viewerGroup.value = idpPlan?.viewer_group || current.KEYCLOAK_VIEWER_GROUP || "KRATE_VIEWERS";
+        if (trustSelect) trustSelect.value = idpPlan?.idp_truststore || "local";
+        if (issuerInput && idpPlan?.issuer && !issuerInput.value) issuerInput.value = idpPlan.issuer;
+        if (clientIdInput && idpPlan?.client_id && !clientIdInput.value) clientIdInput.value = idpPlan.client_id;
+        if (idpPlan?.mfa_claim_name && idpPlan?.mfa_claim_value) {
+          if (mfaClaimNameInput && !mfaClaimNameInput.value) mfaClaimNameInput.value = idpPlan.mfa_claim_name;
+          if (mfaClaimValInput && !mfaClaimValInput.value) mfaClaimValInput.value = idpPlan.mfa_claim_value;
+          const claimRadio = document.querySelector('input[name="wizard-idp-mfa"][value="claim"]');
+          if (claimRadio) claimRadio.checked = true;
+        } else if (idpPlan?.mfa_not_asserted === true) {
+          const pingRadio = document.querySelector('input[name="wizard-idp-mfa"][value="ping"]');
+          if (pingRadio) pingRadio.checked = true;
+        }
         if (fqdnInput && current["KAFKA_UI_FQDN"]) fqdnInput.value = current["KAFKA_UI_FQDN"];
+        if (httpsPortInput && current["KAFKA_UI_HTTPS_PORT"]) httpsPortInput.value = current["KAFKA_UI_HTTPS_PORT"];
       } catch (e) {
         console.warn("Configuration fetch error:", e);
       }
@@ -699,9 +720,11 @@
         const secret = document.getElementById("wizard-input-idp-client-secret")?.value;
         if (secret) overrides.ping_client_secret = secret;
         const adminGroup = document.getElementById("wizard-input-idp-admin-group")?.value.trim();
-        if (adminGroup) overrides.KEYCLOAK_ADMIN_GROUP = adminGroup;
+        if (adminGroup) overrides.idp_admin_group = adminGroup;
         const viewerGroup = document.getElementById("wizard-input-idp-viewer-group")?.value.trim();
-        if (viewerGroup) overrides.KEYCLOAK_VIEWER_GROUP = viewerGroup;
+        if (viewerGroup) overrides.idp_viewer_group = viewerGroup;
+        const idpTruststore = document.getElementById("wizard-select-idp-truststore")?.value.trim();
+        if (idpTruststore) overrides.idp_truststore = idpTruststore;
         const mfaChoice = document.querySelector('input[name="wizard-idp-mfa"]:checked')?.value;
         if (mfaChoice === "claim") {
           const claimName = document.getElementById("wizard-input-idp-mfa-claim-name")?.value.trim() || "";
@@ -1171,7 +1194,7 @@
     });
   }
 
-  function updateSsoPipelineStages(status) {
+  function updateSsoPipelineStages(status, stageOutcomes = null) {
     if (dom.ssoPipelineStatus) {
       if (status === "running") {
         dom.ssoPipelineStatus.textContent = "Orchestrating...";
@@ -1187,22 +1210,55 @@
         dom.ssoPipelineStatus.className = "badge badge-neutral";
       }
     }
+    let outcomes = null;
+    if (stageOutcomes && typeof stageOutcomes === "object") {
+      if (stageOutcomes.stages && typeof stageOutcomes.stages === "object") {
+        outcomes = stageOutcomes.stages;
+      } else if (
+        stageOutcomes.result &&
+        typeof stageOutcomes.result === "object" &&
+        stageOutcomes.result.stages &&
+        typeof stageOutcomes.result.stages === "object"
+      ) {
+        outcomes = stageOutcomes.result.stages;
+      } else {
+        outcomes = stageOutcomes;
+      }
+    }
+    const stageKeys = ["preflight", "realm", "auth_plan", "reconcile", "verify"];
     for (let i = 1; i <= 5; i++) {
       const stageEl = document.getElementById(`sso-stage-${i}`);
       const iconEl = document.getElementById(`stage-icon-${i}`);
+      const rawOutcome = outcomes
+        ? outcomes[String(i)] ?? outcomes[i] ?? outcomes[`stage_${i}`] ?? outcomes[stageKeys[i - 1]] ?? null
+        : null;
+      const stageStatus = typeof rawOutcome === "string" ? rawOutcome.toLowerCase() : null;
+
+      let stageClass = "pipeline-stage";
+      let stageIcon = "○";
+      if (stageStatus === "succeeded" || stageStatus === "completed") {
+        stageClass = "pipeline-stage completed";
+        stageIcon = "✓";
+      } else if (stageStatus === "failed" || stageStatus === "error") {
+        stageClass = "pipeline-stage error";
+        stageIcon = "✗";
+      } else if (
+        stageStatus === "skipped" ||
+        stageStatus === "not_applicable" ||
+        stageStatus === "not_selected"
+      ) {
+        stageClass = "pipeline-stage skipped";
+        stageIcon = "—";
+      } else if (stageStatus === "running" || stageStatus === "active" || (!outcomes && status === "running")) {
+        stageClass = "pipeline-stage active";
+        stageIcon = "⋯";
+      }
+
       if (stageEl) {
-        stageEl.className =
-          status === "succeeded"
-            ? "pipeline-stage completed"
-            : status === "failed"
-              ? "pipeline-stage error"
-              : status === "running"
-                ? "pipeline-stage active"
-                : "pipeline-stage";
+        stageEl.className = stageClass;
       }
       if (iconEl) {
-        iconEl.textContent =
-          status === "succeeded" ? "✓" : status === "failed" ? "✗" : status === "running" ? "⋯" : "○";
+        iconEl.textContent = stageIcon;
       }
     }
   }
@@ -1219,6 +1275,7 @@
     const sseUrl = `/api/v1/jobs/${jobId}/stream?last_event_id=${state.lastEventId}`;
     const source = new EventSource(sseUrl);
     state.sseSource = source;
+    const stdoutLines = [];
 
     source.onopen = () => {
       dom.terminalConnStatus.textContent = "Connected (SSE)";
@@ -1231,7 +1288,12 @@
         if (payload.seq) {
           state.lastEventId = payload.seq;
         }
-        appendTerminalLine(payload.text || "", payload.stream || "stdout");
+        const streamName = payload.stream || "stdout";
+        const lineText = payload.text || "";
+        if (streamName === "stdout" && typeof lineText === "string" && !lineText.startsWith("==> ")) {
+          stdoutLines.push(lineText);
+        }
+        appendTerminalLine(lineText, streamName);
       } catch (e) {
         appendTerminalLine(event.data);
       }
@@ -1239,10 +1301,28 @@
 
     source.addEventListener("done", (event) => {
       let finishedSucceeded = false;
+      let ssoStageOutcomes = null;
       try {
         const payload = JSON.parse(event.data);
         const isSuccess = payload.status === "succeeded";
         finishedSucceeded = isSuccess;
+        if (payload.stages && typeof payload.stages === "object") {
+          ssoStageOutcomes = payload.stages;
+        } else if (payload.result && typeof payload.result === "object" && payload.result.stages) {
+          ssoStageOutcomes = payload.result.stages;
+        } else if (stdoutLines.length > 0) {
+          const candidateJson = stdoutLines.join("\n").trim();
+          if (candidateJson.startsWith("{") && candidateJson.endsWith("}")) {
+            try {
+              const parsedOut = JSON.parse(candidateJson);
+              if (parsedOut && typeof parsedOut.stages === "object") {
+                ssoStageOutcomes = parsedOut.stages;
+              }
+            } catch (_jsonErr) {
+              // Ignore non-JSON stdout logs
+            }
+          }
+        }
         appendTerminalLine(`\n[System] Job finished with status: ${payload.status} (exit code: ${payload.exit_code})`, isSuccess ? "stdout" : "stderr");
 
         // Handle ephemeral one-time credentials
@@ -1283,7 +1363,7 @@
           finishedAction === "auth_transition" ||
           finishedAction === "auth_fallback"
         ) {
-          updateSsoPipelineStages(finishedSucceeded ? "succeeded" : "failed");
+          updateSsoPipelineStages(finishedSucceeded ? "succeeded" : "failed", ssoStageOutcomes);
         }
         source.close();
         state.sseSource = null;
@@ -3247,9 +3327,12 @@
       }
     });
 
-    dom.btnSsoFallback?.addEventListener("click", () => {
+    dom.btnSsoFallback?.addEventListener("click", async () => {
       const target = dom.selectSsoTarget?.value || "both";
-      triggerJob("auth_fallback", { target, mode: "local" });
+      const job = await triggerJob("auth_fallback", { target, mode: "local" });
+      if (job && job.job_id) {
+        updateSsoPipelineStages("running");
+      }
     });
 
     // Observability & Monitoring actions

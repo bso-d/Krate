@@ -1516,6 +1516,37 @@ html, body {
   border-color: var(--mui-primary-border);
 }
 
+.pipeline-stage.completed {
+  border-color: var(--mui-success);
+}
+
+.pipeline-stage.completed .stage-status-icon {
+  color: var(--mui-success);
+  font-weight: 700;
+}
+
+.pipeline-stage.error {
+  border-color: var(--mui-error);
+}
+
+.pipeline-stage.error .stage-status-icon {
+  color: var(--mui-error);
+  font-weight: 700;
+}
+
+.pipeline-stage.active {
+  border-color: var(--mui-warning);
+}
+
+.pipeline-stage.active .stage-status-icon {
+  color: var(--mui-warning);
+}
+
+.pipeline-stage.skipped {
+  opacity: 0.65;
+  border-style: dashed;
+}
+
 .stage-header,
 .step-header {
   display: flex;

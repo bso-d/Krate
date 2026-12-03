@@ -622,7 +622,14 @@ _execute_staged_config_work() {
         ;;
       IDENTITY_UP)
         _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status applying >/dev/null || return 1
-        if ! "$SCRIPT_DIR/krate" identity up >&2; then
+        local should_run_identity_up=true
+        if declare -F cluster_project >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
+          local cl_proj cl_any_running
+          cl_proj="$(cluster_project)"
+          cl_any_running="$(docker ps -q --filter "label=com.docker.compose.project=$cl_proj" 2>/dev/null | head -1 || true)"
+          [[ -n "$cl_any_running" ]] || should_run_identity_up=false
+        fi
+        if [[ "$should_run_identity_up" == "true" ]] && ! "$SCRIPT_DIR/krate" identity up >&2; then
           err_msg="Failed reconciling the identity stack"
           if [[ "$emit_json" == "true" ]]; then
             _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg"

@@ -726,8 +726,61 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
         for cred_link in ('cred-link-kafbat', 'cred-link-grafana', 'cred-link-perses'):
             self.assertIn(f'getElementById("{cred_link}")', app_js)
         self.assertIn('updateSsoPipelineStages(', app_js)
+        self.assertIn('updateSsoPipelineStages(finishedSucceeded ? "succeeded" : "failed", ssoStageOutcomes)', app_js)
+        self.assertIn('"pipeline-stage skipped"', app_js)
+        self.assertIn('overrides.idp_admin_group = adminGroup', app_js)
+        self.assertIn('overrides.idp_viewer_group = viewerGroup', app_js)
+        self.assertIn('overrides.idp_truststore = idpTruststore', app_js)
+        self.assertIn('id="wizard-select-idp-truststore"', index_html)
         for secret_opt in ('KEYCLOAK_KAFBAT_KAFKA_CLIENT_SECRET', 'PING_KEYCLOAK_CLIENT_SECRET'):
             self.assertIn(f'<option value="{secret_opt}">{secret_opt}</option>', index_html)
+
+        import importlib.util
+        ops_spec = importlib.util.spec_from_file_location('krate_sso_operations', ROOT / 'sso/operations.py')
+        self.assertIsNotNone(ops_spec)
+        ops_mod = importlib.util.module_from_spec(ops_spec)
+        ops_spec.loader.exec_module(ops_mod)
+
+        kraft_custom_svcs = [
+            s['service'] for s in ops_mod.affected_services_for_key(
+                key='KAFKA_ADVERTISED_HOST',
+                target='.env',
+                cluster_project='legacy-epc',
+                monitor_project='krate-kraft-monitoring',
+                effective_env={},
+                effective_mon_env={},
+                edition='kraft',
+            )
+        ]
+        self.assertEqual(kraft_custom_svcs, ['kafka-92', 'kafka-93', 'kafka-94', 'kafka-95'])
+
+        epc_custom_svcs = [
+            s['service'] for s in ops_mod.affected_services_for_key(
+                key='KAFKA_ADVERTISED_HOST',
+                target='.env',
+                cluster_project='custom-cluster',
+                monitor_project='krate-epc-monitoring',
+                effective_env={},
+                effective_mon_env={},
+                edition='epc',
+            )
+        ]
+        self.assertEqual(epc_custom_svcs, ['kafka-92', 'kafka-93'])
+
+        perses_local_stages = ops_mod.compute_auth_transition_stages({
+            'state': 'succeeded',
+            'mode': 'local',
+            'target': 'perses',
+            'grafana_prep_action': 'not_applicable',
+            'targets': {'perses': {'status': 'succeeded', 'verified': True}},
+        })
+        self.assertEqual(perses_local_stages, {
+            '1': 'skipped',
+            '2': 'skipped',
+            '3': 'skipped',
+            '4': 'succeeded',
+            '5': 'skipped',
+        })
 
 
 if __name__ == '__main__':

@@ -1650,6 +1650,13 @@
               <input type="text" id="wizard-input-idp-viewer-group" class="text-input" value="KRATE_VIEWERS">
             </div>
           </div>
+          <div class="form-group mb-3">
+            <label for="wizard-select-idp-truststore" class="form-label">IdP TLS Certificate Trust</label>
+            <select id="wizard-select-idp-truststore" class="select-input">
+              <option value="local">Local CA in auth/keycloak/truststores (Enterprise / Private CA)</option>
+              <option value="system">System JVM Truststore (Publicly Trusted CA)</option>
+            </select>
+          </div>
           <fieldset class="form-group mb-3">
             <legend class="form-label">How does PingFederate prove MFA?</legend>
             <label class="block mb-2"><input type="radio" name="wizard-idp-mfa" value="claim"> Require a claim in the ID token</label>
