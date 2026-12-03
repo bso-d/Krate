@@ -338,11 +338,11 @@ class Reconciler:
             if self.fresh(key, name, role):
                 self.ledger.touch(key, entry)
                 return
-            # Record the user after apply: if confirmation fails, the grant it left
-            # is still revoked by the group checks, the sweep and a restart.
+            # Record the user first: if anything below fails, the grant it may have
+            # left is still revoked by the group checks, the sweep and a restart.
             self.verified.pop(key, None)
-            self.apply(name, subject, role)
             self.ledger.touch(key, entry)
+            self.apply(name, subject, role)
             self.confirm(name, role, user_token)
             self.verified[key] = (role, name, time.time())
 

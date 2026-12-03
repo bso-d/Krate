@@ -545,6 +545,9 @@ _reconcile_config_service() {
       sync_truststore_env >&2 || true
     fi
     if [[ "$reason" == "auth_transition" && ( "$svc" == "kafka-ui" || "$svc" == "proxy" ) ]]; then
+      if [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" && ! -f "$SCRIPT_DIR/auth/ui/runtime.yml" ]]; then
+        ( set -eo pipefail; _orig_cmd_auth configure ) >&2
+      fi
       ( set -eo pipefail; _orig_cmd_auth apply ) >&2
     elif [[ "$svc" == "keycloak" || "$svc" == "keycloak-db" ]]; then
       identity_compose up -d --pull never --no-build --no-deps "$svc" >&2

@@ -626,6 +626,13 @@
       try {
         const res = await apiPost("/api/v1/auth/discover", { issuer_url: issuerVal });
         if (res && res.status === "ok") {
+          state.wizardDiscoveredIdp = {
+            issuer: issuerVal,
+            authorization_url: res.authorization_endpoint || "",
+            token_url: res.token_endpoint || "",
+            userinfo_url: res.userinfo_endpoint || "",
+            jwks_url: res.jwks_uri || "",
+          };
           showToast("OIDC Discovery successful!", "success");
           if (detailsBox) {
             detailsBox.innerHTML = `
@@ -636,10 +643,12 @@
             `;
           }
         } else {
+          state.wizardDiscoveredIdp = null;
           showToast(res?.error || "Discovery failed", "error");
           if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Discovery Error: ${res?.error || "Endpoint unreachable"}</span>`;
         }
       } catch (err) {
+        state.wizardDiscoveredIdp = null;
         showToast(`Discovery error: ${err.message}`, "error");
         if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Network Error: ${err.message}</span>`;
       }
@@ -660,7 +669,15 @@
 
       if (presetId === "ping_federate") {
         const idpIssuer = document.getElementById("wizard-input-idp-issuer")?.value.trim() || "";
-        if (idpIssuer) overrides.idp_issuer = idpIssuer;
+        if (idpIssuer) {
+          overrides.idp_issuer = idpIssuer;
+          if (state.wizardDiscoveredIdp && state.wizardDiscoveredIdp.issuer === idpIssuer) {
+            if (state.wizardDiscoveredIdp.authorization_url) overrides.authorization_url = state.wizardDiscoveredIdp.authorization_url;
+            if (state.wizardDiscoveredIdp.token_url) overrides.token_url = state.wizardDiscoveredIdp.token_url;
+            if (state.wizardDiscoveredIdp.userinfo_url) overrides.userinfo_url = state.wizardDiscoveredIdp.userinfo_url;
+            if (state.wizardDiscoveredIdp.jwks_url) overrides.jwks_url = state.wizardDiscoveredIdp.jwks_url;
+          }
+        }
         const idpClientId = document.getElementById("wizard-input-idp-client-id")?.value.trim() || "";
         if (idpClientId) overrides.idp_client_id = idpClientId;
         const secret = document.getElementById("wizard-input-idp-client-secret")?.value;
@@ -1115,6 +1132,42 @@
         line.style.display = "none";
       }
     });
+  }
+
+  function updateSsoPipelineStages(status) {
+    if (dom.ssoPipelineStatus) {
+      if (status === "running") {
+        dom.ssoPipelineStatus.textContent = "Orchestrating...";
+        dom.ssoPipelineStatus.className = "badge badge-warning";
+      } else if (status === "succeeded") {
+        dom.ssoPipelineStatus.textContent = "Completed";
+        dom.ssoPipelineStatus.className = "badge badge-success";
+      } else if (status === "failed") {
+        dom.ssoPipelineStatus.textContent = "Failed";
+        dom.ssoPipelineStatus.className = "badge badge-danger";
+      } else {
+        dom.ssoPipelineStatus.textContent = "Ready to Execute";
+        dom.ssoPipelineStatus.className = "badge badge-neutral";
+      }
+    }
+    for (let i = 1; i <= 5; i++) {
+      const stageEl = document.getElementById(`sso-stage-${i}`);
+      const iconEl = document.getElementById(`stage-icon-${i}`);
+      if (stageEl) {
+        stageEl.className =
+          status === "succeeded"
+            ? "pipeline-stage completed"
+            : status === "failed"
+              ? "pipeline-stage error"
+              : status === "running"
+                ? "pipeline-stage active"
+                : "pipeline-stage";
+      }
+      if (iconEl) {
+        iconEl.textContent =
+          status === "succeeded" ? "✓" : status === "failed" ? "✗" : status === "running" ? "⋯" : "○";
+      }
+    }
   }
 
   function connectJobStream(jobId) {
@@ -3132,42 +3185,6 @@
     });
 
     // SSO actions
-    function updateSsoPipelineStages(status) {
-      if (dom.ssoPipelineStatus) {
-        if (status === "running") {
-          dom.ssoPipelineStatus.textContent = "Orchestrating...";
-          dom.ssoPipelineStatus.className = "badge badge-warning";
-        } else if (status === "succeeded") {
-          dom.ssoPipelineStatus.textContent = "Completed";
-          dom.ssoPipelineStatus.className = "badge badge-success";
-        } else if (status === "failed") {
-          dom.ssoPipelineStatus.textContent = "Failed";
-          dom.ssoPipelineStatus.className = "badge badge-danger";
-        } else {
-          dom.ssoPipelineStatus.textContent = "Ready to Execute";
-          dom.ssoPipelineStatus.className = "badge badge-neutral";
-        }
-      }
-      for (let i = 1; i <= 5; i++) {
-        const stageEl = document.getElementById(`sso-stage-${i}`);
-        const iconEl = document.getElementById(`stage-icon-${i}`);
-        if (stageEl) {
-          stageEl.className =
-            status === "succeeded"
-              ? "pipeline-stage completed"
-              : status === "failed"
-                ? "pipeline-stage error"
-                : status === "running"
-                  ? "pipeline-stage active"
-                  : "pipeline-stage";
-        }
-        if (iconEl) {
-          iconEl.textContent =
-            status === "succeeded" ? "✓" : status === "failed" ? "✗" : status === "running" ? "⋯" : "○";
-        }
-      }
-    }
-
     dom.btnRunSso?.addEventListener("click", async () => {
       const target = dom.selectSsoTarget.value;
       const mode = dom.selectSsoMode.value;

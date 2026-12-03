@@ -998,6 +998,20 @@ class JobSupervisor:
         except RuntimeError:
             pass
 
+    def acquire_sync_mutation(self, label: str = "config") -> Tuple[bool, str]:
+        if self.workspace_mgr is not None:
+            has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
+            if has_mut:
+                return False, (lock_holder or "active")
+        acquired = self._mutation_lock.acquire(blocking=False)
+        if not acquired:
+            holder = self.get_active_mutation_job_id() or "active"
+            return False, holder
+        slot_id = f"sync-{label}-{uuid.uuid4().hex[:8]}"
+        with self._jobs_lock:
+            self._active_mutation_job_id = slot_id
+        return True, slot_id
+
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._jobs_lock:
             found = self._jobs.get(job_id)
@@ -3486,83 +3500,87 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(400, {"error": f"Unsupported configuration operation: {sub_op}"})
                     return
 
+                sync_slot_id: Optional[str] = None
                 if sub_op in ("apply", "draft", "recover"):
-                    has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
-                    active_job_id = self.job_supervisor.get_active_mutation_job_id()
-                    if has_mut or active_job_id:
-                        holder = lock_holder or active_job_id or "active"
+                    acquired_slot, slot_or_holder = self.job_supervisor.acquire_sync_mutation(f"config-{sub_op}")
+                    if not acquired_slot:
                         self._send_json(
                             409,
                             {
-                                "error": f"Another mutation operation is active ({holder}). Wait for it to finish.",
+                                "error": f"Another mutation operation is active ({slot_or_holder}). Wait for it to finish.",
                                 "status": "conflict",
                             },
                         )
                         return
+                    sync_slot_id = slot_or_holder
 
-                if sub_op == "recover":
-                    rc, out = self.data_collector.run_config_operation("recover", context=op_ctx)
-                    status_code = 200 if rc == 0 else 409
-                    self._send_json(status_code, out)
-                    return
+                try:
+                    if sub_op == "recover":
+                        rc, out = self.data_collector.run_config_operation("recover", context=op_ctx)
+                        status_code = 200 if rc == 0 else 409
+                        self._send_json(status_code, out)
+                        return
 
-                target = body.get("target", ".env")
-                if target not in (".env", "monitoring/.env"):
-                    self._send_json(400, {"error": f"Unsupported configuration target: {target}"})
-                    return
+                    target = body.get("target", ".env")
+                    if target not in (".env", "monitoring/.env"):
+                        self._send_json(400, {"error": f"Unsupported configuration target: {target}"})
+                        return
 
-                req_payload: Dict[str, Any] = {
-                    "target": target,
-                    "expected_revision": body.get("expected_revision"),
-                    "action": body.get("action", "save"),
-                }
-                if req_payload["action"] == "discard" and sub_op == "draft":
-                    rc, out = self.data_collector.run_config_operation("draft", req_payload, context=op_ctx)
-                    self._send_json(200 if rc == 0 else 400, out)
-                    return
+                    req_payload: Dict[str, Any] = {
+                        "target": target,
+                        "expected_revision": body.get("expected_revision"),
+                        "action": body.get("action", "save"),
+                    }
+                    if req_payload["action"] == "discard" and sub_op == "draft":
+                        rc, out = self.data_collector.run_config_operation("draft", req_payload, context=op_ctx)
+                        self._send_json(200 if rc == 0 else 400, out)
+                        return
 
-                if "raw" in body and body.get("raw") is not None:
-                    req_payload["mode"] = "raw"
-                    req_payload["raw"] = str(body.get("raw"))
-                elif isinstance(body.get("entries"), dict):
-                    req_payload["mode"] = "entries"
-                    req_payload["entries"] = body["entries"]
-                elif body.get("key"):
-                    req_payload["mode"] = "entries"
-                    req_payload["entries"] = {str(body["key"]): "" if body.get("value") is None else str(body["value"])}
-                else:
-                    self._send_json(400, {"error": "Missing 'key', 'entries', or 'raw' parameter"})
-                    return
+                    if "raw" in body and body.get("raw") is not None:
+                        req_payload["mode"] = "raw"
+                        req_payload["raw"] = str(body.get("raw"))
+                    elif isinstance(body.get("entries"), dict):
+                        req_payload["mode"] = "entries"
+                        req_payload["entries"] = body["entries"]
+                    elif body.get("key"):
+                        req_payload["mode"] = "entries"
+                        req_payload["entries"] = {str(body["key"]): "" if body.get("value") is None else str(body["value"])}
+                    else:
+                        self._send_json(400, {"error": "Missing 'key', 'entries', or 'raw' parameter"})
+                        return
 
-                rc, out = self.data_collector.run_config_operation(sub_op, req_payload, context=op_ctx)
-                if rc == 0:
-                    out.setdefault("status", "ok")
-                    out.setdefault("target", target)
-                    self._send_json(200, out)
-                else:
-                    err_code = out.get("error_code")
-                    st = out.get("state")
-                    http_code = 409 if (err_code in ("stale_revision", "recovery_required") or st == "recovery_required") else 400
-                    self._send_json(http_code, out)
+                    rc, out = self.data_collector.run_config_operation(sub_op, req_payload, context=op_ctx)
+                    if rc == 0:
+                        out.setdefault("status", "ok")
+                        out.setdefault("target", target)
+                        self._send_json(200, out)
+                    else:
+                        err_code = out.get("error_code")
+                        st = out.get("state")
+                        http_code = 409 if (err_code in ("stale_revision", "recovery_required") or st == "recovery_required") else 400
+                        self._send_json(http_code, out)
+                finally:
+                    if sync_slot_id:
+                        self.job_supervisor.release_mutation_job(sync_slot_id)
             except Exception as ex:
                 self._send_json(400, {"error": str(ex)})
             return
 
         # 5b. Presets Apply: /api/v1/presets/apply
         if path == "/api/v1/presets/apply":
+            sync_slot_id: Optional[str] = None
             try:
-                has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
-                active_job_id = self.job_supervisor.get_active_mutation_job_id()
-                if has_mut or active_job_id:
-                    holder = lock_holder or active_job_id or "active"
+                acquired_slot, slot_or_holder = self.job_supervisor.acquire_sync_mutation("presets-apply")
+                if not acquired_slot:
                     self._send_json(
                         409,
                         {
-                            "error": f"Another mutation operation is active ({holder}). Wait for it to finish.",
+                            "error": f"Another mutation operation is active ({slot_or_holder}). Wait for it to finish.",
                             "status": "conflict",
                         },
                     )
                     return
+                sync_slot_id = slot_or_holder
 
                 body = self._read_json_body() or {}
                 preset_id = body.get("preset_id", "standalone")
@@ -3647,6 +3665,16 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     if k.isupper() and isinstance(v, str):
                         entries[k] = v
 
+                # Stage and validate auth artifacts BEFORE applying/reconciling .env so live
+                # reconciliation never runs against missing runtime.yml / pingfederate-idp.json,
+                # and roll back staged artifacts if config apply fails.
+                stage_err, rollback_fn, post_apply_fn = self._stage_preset_auth_artifacts(
+                    preset_id, entries, overrides, op_ctx
+                )
+                if stage_err:
+                    self._send_json(400, {"state": "failed", "error": stage_err})
+                    return
+
                 req_payload = {
                     "target": ".env",
                     "expected_revision": expected_rev,
@@ -3655,15 +3683,27 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     "entries": entries,
                 }
                 rc, out = self.data_collector.run_config_operation("apply", req_payload, context=op_ctx)
-                if rc == 0:
-                    auth_err = self._configure_preset_auth_artifacts(preset_id, entries, overrides, op_ctx)
+                if rc != 0:
+                    if rollback_fn is not None:
+                        rollback_fn()
+                    status_code = 409 if out.get("error_code") == "stale_revision" else 400
+                    self._send_json(status_code, out)
+                    return
+
+                if post_apply_fn is not None:
+                    auth_err = post_apply_fn()
                     if auth_err:
+                        if rollback_fn is not None:
+                            rollback_fn()
                         self._send_json(400, {"state": "failed", "error": auth_err})
                         return
-                status_code = 200 if rc == 0 else (409 if out.get("error_code") == "stale_revision" else 400)
-                self._send_json(status_code, out)
+
+                self._send_json(200, out)
             except Exception as ex:
                 self._send_json(400, {"error": str(ex)})
+            finally:
+                if sync_slot_id:
+                    self.job_supervisor.release_mutation_job(sync_slot_id)
             return
 
         # 5c. OIDC Discovery Proxy: /api/v1/auth/discover
@@ -4172,68 +4212,205 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         return ctx_ssl
 
     @staticmethod
-    def _configure_preset_auth_artifacts(
+    def _stage_preset_auth_artifacts(
         preset_id: str,
         entries: Dict[str, Any],
         overrides: Dict[str, Any],
         op_ctx: OperationContext,
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], Optional[Any], Optional[Any]]:
         if not op_ctx.effective_dir:
-            return None
+            return None, None, None
         krate_bin, ws_path = op_ctx.cli_for_action("auth")
         if not os.path.isfile(krate_bin) or not os.access(krate_bin, os.X_OK):
-            return None
+            return None, None, None
 
         idp_issuer = str(overrides.get("idp_issuer") or "").strip()
         auth_cfg = str(entries.get("KAFKA_UI_AUTH_CONFIG") or "").strip()
+        idp_plan_path = os.path.join(ws_path, "auth", "keycloak", "pingfederate-idp.json")
+        runtime_path = os.path.join(ws_path, "auth", "ui", "runtime.yml")
+        env_path = os.path.join(ws_path, ".env")
+
+        if preset_id in ("ping_federate", "ping-federate") and not idp_issuer and not os.path.isfile(idp_plan_path):
+            return (
+                "PingFederate preset requires an IdP Issuer URL (idp_issuer) when auth/keycloak/pingfederate-idp.json is not already present.",
+                None,
+                None,
+            )
+
+        prev_env_bytes: Optional[bytes] = None
+        if os.path.isfile(env_path):
+            try:
+                with open(env_path, "rb") as ef:
+                    prev_env_bytes = ef.read()
+            except OSError:
+                prev_env_bytes = None
+
+        prev_artifacts: Dict[str, Optional[bytes]] = {}
+        for art_path in (runtime_path, idp_plan_path):
+            if os.path.isfile(art_path):
+                try:
+                    with open(art_path, "rb") as af:
+                        prev_artifacts[art_path] = af.read()
+                except OSError:
+                    prev_artifacts[art_path] = None
+            else:
+                prev_artifacts[art_path] = None
+
+        def rollback_artifacts() -> None:
+            for target_path, content in prev_artifacts.items():
+                try:
+                    if content is None:
+                        if os.path.isfile(target_path):
+                            os.remove(target_path)
+                    else:
+                        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                        with open(target_path, "wb") as wf:
+                            wf.write(content)
+                except OSError:
+                    pass
+
         temp_site_file: Optional[str] = None
         try:
             if preset_id in ("ping_federate", "ping-federate") and idp_issuer:
+                raw_pub = str(entries.get("KEYCLOAK_PUBLIC_URL") or "https://localhost/identity").strip().rstrip("/")
+                root_pub = raw_pub[: -len("/identity")] if raw_pub.endswith("/identity") else raw_pub
+                issuer_base = idp_issuer.rstrip("/")
+                raw_clusters = overrides.get("clusters")
+                if isinstance(raw_clusters, list) and raw_clusters:
+                    clusters = [str(c).strip() for c in raw_clusters if str(c).strip()]
+                elif getattr(op_ctx, "edition", "kraft") == "epc" or preset_id in ("epc_production", "epc"):
+                    clusters = ["epc-local", "epc-peer"]
+                else:
+                    clusters = [str(entries.get("KAFKA_CLUSTER_NAME") or "krate-kraft")]
+
                 site_payload: Dict[str, Any] = {
                     "issuer": idp_issuer,
-                    "public_url": str(entries.get("KEYCLOAK_PUBLIC_URL") or "https://localhost/identity"),
+                    "public_url": root_pub or "https://localhost",
                     "client_id": str(overrides.get("idp_client_id") or "krate-keycloak").strip() or "krate-keycloak",
-                    "viewer_group": str(entries.get("KEYCLOAK_VIEWER_GROUP") or overrides.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS"),
-                    "admin_group": str(entries.get("KEYCLOAK_ADMIN_GROUP") or overrides.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS"),
+                    "viewer_group": str(
+                        entries.get("KEYCLOAK_VIEWER_GROUP")
+                        or overrides.get("KEYCLOAK_VIEWER_GROUP")
+                        or "KRATE_VIEWERS"
+                    ),
+                    "admin_group": str(
+                        entries.get("KEYCLOAK_ADMIN_GROUP")
+                        or overrides.get("KEYCLOAK_ADMIN_GROUP")
+                        or "KRATE_ADMINS"
+                    ),
                     "groups_claim": str(overrides.get("groups_claim") or "groups"),
                     "scopes": ["openid", "profile", "email"],
+                    "clusters": clusters,
+                    "authorization_url": str(
+                        overrides.get("authorization_url")
+                        or overrides.get("authorization_endpoint")
+                        or f"{issuer_base}/as/authorization.oauth2"
+                    ),
+                    "token_url": str(
+                        overrides.get("token_url")
+                        or overrides.get("token_endpoint")
+                        or f"{issuer_base}/as/token.oauth2"
+                    ),
+                    "userinfo_url": str(
+                        overrides.get("userinfo_url")
+                        or overrides.get("userinfo_endpoint")
+                        or f"{issuer_base}/idp/userinfo.openid"
+                    ),
+                    "jwks_url": str(
+                        overrides.get("jwks_url")
+                        or overrides.get("jwks_uri")
+                        or f"{issuer_base}/pf/JWKS"
+                    ),
                     "mfa_not_asserted": True,
                 }
                 fd, temp_site_file = tempfile.mkstemp(prefix=".krate-preset-site-", suffix=".json", dir=ws_path)
                 os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(site_payload, f, indent=2)
+                for stale_art in (runtime_path, idp_plan_path):
+                    if os.path.isfile(stale_art):
+                        try:
+                            os.remove(stale_art)
+                        except OSError:
+                            pass
                 cmd = [krate_bin, "auth", "configure", temp_site_file]
             elif auth_cfg == "runtime.yml":
-                cmd = [krate_bin, "auth", "configure"]
+                cmd = [krate_bin, "auth", "configure", "--force"]
             elif auth_cfg == "local.yml":
                 cmd = [krate_bin, "auth", "configure", "--local"]
             else:
-                return None
+                return None, None, None
 
-            direct_ok, sg_needed = check_docker_socket_permission()
-            if not direct_ok and sg_needed:
-                cmd = ["sg", "docker", "-c", shlex.join(cmd)]
-            res = subprocess.run(
-                cmd,
-                cwd=ws_path,
-                env=op_ctx.subprocess_env(),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            # Temporarily stage candidate .env entries so `krate auth configure` plans
+            # artifacts against the new settings before `krate config apply` reconciles,
+            # then restore original .env bytes so `config apply` sees the expected revision.
+            try:
+                cur_map: Dict[str, str] = {}
+                if os.path.isfile(env_path):
+                    with open(env_path, "r", encoding="utf-8", errors="replace") as ef:
+                        for raw_line in ef:
+                            stripped = raw_line.strip()
+                            if stripped and not stripped.startswith("#") and "=" in stripped:
+                                k_env, v_env = stripped.split("=", 1)
+                                cur_map[k_env.strip()] = v_env.strip().strip("'\"")
+                cur_map.update({k: str(v) for k, v in entries.items() if v is not None})
+                staged_lines = [f"{k}={v}" for k, v in cur_map.items()]
+                with open(env_path, "w", encoding="utf-8") as wf:
+                    wf.write("\n".join(staged_lines) + "\n")
+                os.chmod(env_path, 0o600)
+            except OSError:
+                pass
+
+            try:
+                direct_ok, sg_needed = check_docker_socket_permission()
+                if not direct_ok and sg_needed:
+                    cmd = ["sg", "docker", "-c", shlex.join(cmd)]
+                res = subprocess.run(
+                    cmd,
+                    cwd=ws_path,
+                    env=op_ctx.subprocess_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            finally:
+                try:
+                    if prev_env_bytes is None:
+                        if os.path.isfile(env_path):
+                            os.remove(env_path)
+                    else:
+                        with open(env_path, "wb") as rf:
+                            rf.write(prev_env_bytes)
+                except OSError:
+                    pass
+
             if res.returncode != 0:
-                return (res.stderr or res.stdout or f"krate auth configure failed (exit {res.returncode})").strip()
-            return None
+                rollback_artifacts()
+                return (
+                    (res.stderr or res.stdout or f"krate auth configure failed (exit {res.returncode})").strip(),
+                    None,
+                    None,
+                )
+            return None, rollback_artifacts, None
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return str(exc)
+            rollback_artifacts()
+            return str(exc), None, None
         finally:
             if temp_site_file and os.path.exists(temp_site_file):
                 try:
                     os.remove(temp_site_file)
                 except OSError:
                     pass
+
+    @staticmethod
+    def _configure_preset_auth_artifacts(
+        preset_id: str,
+        entries: Dict[str, Any],
+        overrides: Dict[str, Any],
+        op_ctx: OperationContext,
+    ) -> Optional[str]:
+        err, _, _ = KrateUIHandler._stage_preset_auth_artifacts(preset_id, entries, overrides, op_ctx)
+        return err
 
     # --- SSE Streaming Handler ---
     def _handle_sse_stream(self, job_id: str, query: dict) -> None:
