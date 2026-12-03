@@ -560,16 +560,20 @@
       if (!planDiv) return;
 
       let html = `
-        <div class="summary-item mb-1"><strong>Selected Architecture:</strong> <code>${preset}</code></div>
-        <div class="summary-item mb-1"><strong>Cluster FQDN / Domain:</strong> <code>${fqdn}</code></div>
-        <div class="summary-item mb-1"><strong>Nginx HTTPS Port:</strong> <code>${httpsPort}</code></div>
+        <div class="summary-item mb-1"><strong>Selected Architecture:</strong> <code>${escapeHtml(preset)}</code></div>
+        <div class="summary-item mb-1"><strong>Cluster FQDN / Domain:</strong> <code>${escapeHtml(fqdn)}</code></div>
+        <div class="summary-item mb-1"><strong>Nginx HTTPS Port:</strong> <code>${escapeHtml(httpsPort)}</code></div>
       `;
       if (preset === "ping_federate") {
         const issuer = document.getElementById("wizard-input-idp-issuer")?.value.trim() || "(unconfigured)";
         const clientId = document.getElementById("wizard-input-idp-client-id")?.value.trim() || "krate-keycloak";
+        const mfaChoice = document.querySelector('input[name="wizard-idp-mfa"]:checked')?.value;
+        const mfaSummary = mfaChoice === "claim" ? "Require the configured ID token claim"
+          : mfaChoice === "ping" ? "PingFederate enforces MFA without a claim" : "Selection required";
         html += `
-          <div class="summary-item mb-1"><strong>PingFederate Issuer:</strong> <code>${issuer}</code></div>
-          <div class="summary-item mb-1"><strong>OIDC Client ID:</strong> <code>${clientId}</code></div>
+          <div class="summary-item mb-1"><strong>PingFederate Issuer:</strong> <code>${escapeHtml(issuer)}</code></div>
+          <div class="summary-item mb-1"><strong>OIDC Client ID:</strong> <code>${escapeHtml(clientId)}</code></div>
+          <div class="summary-item mb-1"><strong>MFA stance:</strong> ${mfaSummary}</div>
           <div class="summary-item mb-1"><strong>Dual-Run OIDC Watcher:</strong> <code>Enabled (idp-watch)</code></div>
         `;
       }
@@ -592,6 +596,18 @@
         }
       } catch (e) {
         console.warn("Host info fetch error:", e);
+      }
+      try {
+        const config = await apiGet("/api/v1/config");
+        const current = config?.env || {};
+        const adminGroup = document.getElementById("wizard-input-idp-admin-group");
+        const viewerGroup = document.getElementById("wizard-input-idp-viewer-group");
+        const fqdnInput = document.getElementById("wizard-input-fqdn");
+        if (adminGroup) adminGroup.value = current.KEYCLOAK_ADMIN_GROUP || "KRATE_ADMINS";
+        if (viewerGroup) viewerGroup.value = current.KEYCLOAK_VIEWER_GROUP || "KRATE_VIEWERS";
+        if (fqdnInput && current["KAFKA_UI_FQDN"]) fqdnInput.value = current["KAFKA_UI_FQDN"];
+      } catch (e) {
+        console.warn("Configuration fetch error:", e);
       }
     });
 
@@ -637,20 +653,20 @@
           if (detailsBox) {
             detailsBox.innerHTML = `
               <div class="text-success font-semibold mb-1">✓ Discovered Endpoints:</div>
-              <div class="text-xs"><strong>Auth:</strong> ${res.authorization_endpoint || "N/A"}</div>
-              <div class="text-xs"><strong>Token:</strong> ${res.token_endpoint || "N/A"}</div>
-              <div class="text-xs"><strong>JWKS:</strong> ${res.jwks_uri || "N/A"}</div>
+              <div class="text-xs"><strong>Auth:</strong> ${escapeHtml(res.authorization_endpoint || "N/A")}</div>
+              <div class="text-xs"><strong>Token:</strong> ${escapeHtml(res.token_endpoint || "N/A")}</div>
+              <div class="text-xs"><strong>JWKS:</strong> ${escapeHtml(res.jwks_uri || "N/A")}</div>
             `;
           }
         } else {
           state.wizardDiscoveredIdp = null;
           showToast(res?.error || "Discovery failed", "error");
-          if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Discovery Error: ${res?.error || "Endpoint unreachable"}</span>`;
+          if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Discovery Error: ${escapeHtml(res?.error || "Endpoint unreachable")}</span>`;
         }
       } catch (err) {
         state.wizardDiscoveredIdp = null;
         showToast(`Discovery error: ${err.message}`, "error");
-        if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Network Error: ${err.message}</span>`;
+        if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Network Error: ${escapeHtml(err.message)}</span>`;
       }
     });
 
@@ -686,6 +702,22 @@
         if (adminGroup) overrides.KEYCLOAK_ADMIN_GROUP = adminGroup;
         const viewerGroup = document.getElementById("wizard-input-idp-viewer-group")?.value.trim();
         if (viewerGroup) overrides.KEYCLOAK_VIEWER_GROUP = viewerGroup;
+        const mfaChoice = document.querySelector('input[name="wizard-idp-mfa"]:checked')?.value;
+        if (mfaChoice === "claim") {
+          const claimName = document.getElementById("wizard-input-idp-mfa-claim-name")?.value.trim() || "";
+          const claimValue = document.getElementById("wizard-input-idp-mfa-claim-value")?.value.trim() || "";
+          if (!claimName || !claimValue) {
+            showToast("Enter both the MFA claim name and required value", "warning");
+            return;
+          }
+          overrides.mfa_claim_name = claimName;
+          overrides.mfa_claim_value = claimValue;
+        } else if (mfaChoice === "ping") {
+          overrides.mfa_not_asserted = true;
+        } else {
+          showToast("Choose how PingFederate proves MFA", "warning");
+          return;
+        }
       }
 
       clearCredentials();
@@ -696,17 +728,22 @@
           overrides: overrides,
         };
         const res = await apiPost("/api/v1/presets/apply", payload);
-        if (res && (res.status === "ok" || res.config_revision)) {
+        if (res && res.state === "succeeded") {
           closeModal(dom.modalSetupWizard);
           showToast("Configuration preset applied successfully!", "success");
-          fetchStatus();
+          await fetchStatus();
         } else {
           showToast(res?.error || "Failed to apply preset", "error");
         }
       } catch (err) {
-        showToast(`Preset apply error: ${err.message}`, "error");
+        if (err.data?.state === "recovery_required") {
+          showToast("Configuration needs recovery. Open Configuration and select Recover.", "error");
+          await fetchConfig();
+        } else {
+          showToast(`Preset apply error: ${err.message}`, "error");
+        }
       } finally {
-        fetchCredentials();
+        await fetchCredentials();
       }
     });
 

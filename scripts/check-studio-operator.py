@@ -420,22 +420,20 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 ws = Path(tmp) / 'kraft'
                 ws.mkdir()
+                apply_payload = ws / 'config-apply.json'
                 auth_log = ws / 'auth-calls.log'
                 krate_bin = ws / 'krate'
                 krate_bin.write_text(
                     '#!/usr/bin/env bash\n'
                     'set -euo pipefail\n'
                     'if [[ "${1:-}" == "config" ]]; then\n'
-                    '  cat >/dev/null || true\n'
-                    '  printf \'{"schema_version":1,"state":"succeeded","status":"ok","config_revision":"rev-1"}\\n\'\n'
+                    f'  if [[ "${{2:-}}" == "apply" ]]; then cat > "{apply_payload}"; else cat >/dev/null || true; fi\n'
+                    '  printf \'{"schema_version":1,"state":"succeeded","new_revision":"rev-1"}\\n\'\n'
                     '  exit 0\n'
                     'fi\n'
-                    'if [[ "${1:-}" == "auth" && "${2:-}" == "configure" ]]; then\n'
+                    'if [[ "${1:-}" == "auth" ]]; then\n'
                     f'  printf "%s\\n" "$*" >> "{auth_log}"\n'
-                    '  if [[ -n "${3:-}" && "${3:-}" != "--local" && -f "${3:-}" ]]; then\n'
-                    f'    cp "${{3}}" "{ws / "captured-site.json"}"\n'
-                    '  fi\n'
-                    '  exit 0\n'
+                    '  exit 99\n'
                     'fi\n'
                     'exit 0\n'
                 )
@@ -492,7 +490,8 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
                             r_plan_st, _, _ = post_req('/api/v1/config/plan', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}, headers)
                             self.assertEqual(r_plan_st, 200)
 
-                        # Presets apply for ping_federate delegates to krate auth configure with temporary site JSON
+                        # The Studio handler delegates one pure request to config apply;
+                        # the CLI lock owns .env and auth artifact publication.
                         r_pf_st, _, _ = post_req(
                             '/api/v1/presets/apply',
                             {
@@ -505,32 +504,30 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
                                     'idp_client_id': 'custom-client',
                                     'KEYCLOAK_ADMIN_GROUP': 'ADMINS_PF',
                                     'KEYCLOAK_VIEWER_GROUP': 'VIEWERS_PF',
+                                    'mfa_not_asserted': True,
                                 },
                             },
                             headers,
                         )
                         self.assertEqual(r_pf_st, 200)
-                    self.assertTrue((ws / 'captured-site.json').is_file())
-                    site_doc = json.loads((ws / 'captured-site.json').read_text())
+                    self.assertTrue(apply_payload.is_file())
+                    request_doc = json.loads(apply_payload.read_text())
+                    self.assertEqual(request_doc['auth_preset']['mode'], 'ping_federate')
+                    site_doc = request_doc['auth_preset']['site']
                     self.assertEqual(site_doc['issuer'], 'https://ping.example.test')
                     self.assertEqual(site_doc['public_url'], 'https://krate.example.test:8443')
                     self.assertEqual(site_doc['client_id'], 'custom-client')
                     self.assertEqual(site_doc['admin_group'], 'ADMINS_PF')
                     self.assertEqual(site_doc['viewer_group'], 'VIEWERS_PF')
-                    self.assertEqual(site_doc['clusters'], ['krate-kraft'])
+                    self.assertNotIn('clusters', site_doc)
+                    self.assertIs(site_doc['mfa_not_asserted'], True)
                     self.assertEqual(site_doc['authorization_url'], 'https://ping.example.test/as/authorization.oauth2')
                     self.assertEqual(site_doc['token_url'], 'https://ping.example.test/as/token.oauth2')
                     self.assertEqual(site_doc['userinfo_url'], 'https://ping.example.test/idp/userinfo.openid')
                     self.assertEqual(site_doc['jwks_url'], 'https://ping.example.test/pf/JWKS')
-                    # Validate generated site_doc against real sso/configure-dual.py configs()
-                    import importlib.util
-                    dual_spec = importlib.util.spec_from_file_location('configure_dual_test', ROOT / 'sso/configure-dual.py')
-                    dual_mod = importlib.util.module_from_spec(dual_spec)
-                    dual_spec.loader.exec_module(dual_mod)
-                    dual_out = dual_mod.configs(site_doc, {'KEYCLOAK_ADMIN_GROUP': 'ADMINS_PF', 'KEYCLOAK_VIEWER_GROUP': 'VIEWERS_PF'})
-                    self.assertIn('ui/runtime.yml', dual_out)
-                    self.assertIn('keycloak/pingfederate-idp.json', dual_out)
-                    # Temporary site file must be cleaned up
+                    self.assertEqual((ws / '.env').read_text(), 'KAFKA_UI_USER=admin\n')
+                    self.assertFalse(auth_log.exists())
+                    self.assertFalse((ws / 'auth' / 'ui' / 'runtime.yml').exists())
                     self.assertEqual(list(ws.glob('.krate-preset-site-*.json')), [])
                 finally:
                     srv.httpd.shutdown()
@@ -586,9 +583,24 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
                 with self.assertRaises(Exception):
                     urllib.request.urlopen(disc_url, context=untrusted_ctx, timeout=5)
 
-                shutil.copyfile(cert, trust_dir / 'enterprise-ca.pem')
+                nested_trust_dir = trust_dir / 'enterprise' / 'roots'
+                nested_trust_dir.mkdir(parents=True)
+                nested_cert = nested_trust_dir / 'enterprise-ca.pem'
+                shutil.copyfile(cert, nested_cert)
                 trusted_ctx = krate_ui.KrateUIHandler._build_discovery_ssl_context(ctx)
                 with urllib.request.urlopen(disc_url, context=trusted_ctx, timeout=5) as resp:
+                    body = json.loads(resp.read().decode('utf-8'))
+                self.assertEqual(body['issuer'], f'https://localhost:{server.server_port}')
+
+                nested_cert.unlink()
+                p12 = nested_trust_dir / 'enterprise-ca.p12'
+                subprocess.run(
+                    ['openssl', 'pkcs12', '-export', '-in', str(cert), '-inkey', str(key),
+                     '-out', str(p12), '-passout', 'pass:'],
+                    check=True, stderr=subprocess.DEVNULL,
+                )
+                p12_ctx = krate_ui.KrateUIHandler._build_discovery_ssl_context(ctx)
+                with urllib.request.urlopen(disc_url, context=p12_ctx, timeout=5) as resp:
                     body = json.loads(resp.read().decode('utf-8'))
                 self.assertEqual(body['issuer'], f'https://localhost:{server.server_port}')
             finally:

@@ -3516,7 +3516,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
 
                 try:
                     if sub_op == "recover":
-                        rc, out = self.data_collector.run_config_operation("recover", context=op_ctx)
+                        rc, out = self.data_collector.run_config_operation("recover", context=op_ctx, timeout=900)
                         status_code = 200 if rc == 0 else 409
                         self._send_json(status_code, out)
                         return
@@ -3588,6 +3588,18 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                 raw_overrides = body.get("overrides")
                 overrides: Dict[str, Any] = raw_overrides if isinstance(raw_overrides, dict) else {}
                 op_ctx = self.workspace_mgr.get_context()
+                expected_rev = expected_rev or op_ctx.config_revision
+                existing_env = self.data_collector.get_config(context=op_ctx).get("env", {})
+                if not isinstance(existing_env, dict):
+                    existing_env = {}
+
+                def existing_or_new(key: str, requested: Any = None) -> str:
+                    if isinstance(requested, str) and requested:
+                        return requested
+                    current = existing_env.get(key)
+                    if isinstance(current, str) and current and current != "REPLACE_ME":
+                        return current
+                    return secrets.token_urlsafe(24)
 
                 host_info = self.data_collector.get_host_info(context=op_ctx)
                 detected_fqdn = host_info.get("fqdn") or host_info.get("primary_ip") or "localhost"
@@ -3603,22 +3615,24 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     entries = {
                         "KAFKA_UI_AUTH_CONFIG": "local.yml",
                         "KEYCLOAK_ENABLED": "false",
+                        "IDP_WATCH_ENABLED": "false",
                         "KAFKA_UI_USER": overrides.get("kafka_ui_user", "admin"),
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(24),
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
                         "KAFKA_UI_FQDN": fqdn_val,
                     }
                 elif preset_id in ("keycloak_local", "keycloak-local"):
                     entries = {
                         "KAFKA_UI_AUTH_CONFIG": "runtime.yml",
                         "KEYCLOAK_ENABLED": "true",
+                        "IDP_WATCH_ENABLED": "false",
                         "KEYCLOAK_PUBLIC_URL": public_url,
                         "KAFKA_UI_FQDN": fqdn_val,
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_ADMIN_PASSWORD": overrides.get("keycloak_admin_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_DB_PASSWORD": overrides.get("keycloak_db_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_CLI_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": overrides.get("keycloak_idp_watch_client_secret") or secrets.token_urlsafe(24),
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
+                        "KEYCLOAK_ADMIN_PASSWORD": existing_or_new("KEYCLOAK_ADMIN_PASSWORD", overrides.get("keycloak_admin_password")),
+                        "KEYCLOAK_DB_PASSWORD": existing_or_new("KEYCLOAK_DB_PASSWORD", overrides.get("keycloak_db_password")),
+                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": existing_or_new("KEYCLOAK_KAFBAT_CLIENT_SECRET"),
+                        "KEYCLOAK_CLI_CLIENT_SECRET": existing_or_new("KEYCLOAK_CLI_CLIENT_SECRET"),
+                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": existing_or_new("KEYCLOAK_IDP_WATCH_CLIENT_SECRET", overrides.get("keycloak_idp_watch_client_secret")),
                     }
                 elif preset_id in ("ping_federate", "ping-federate"):
                     entries = {
@@ -3627,12 +3641,12 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                         "KEYCLOAK_PUBLIC_URL": public_url,
                         "KAFKA_UI_FQDN": fqdn_val,
                         "IDP_WATCH_ENABLED": "true",
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_ADMIN_PASSWORD": overrides.get("keycloak_admin_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_DB_PASSWORD": overrides.get("keycloak_db_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_CLI_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": overrides.get("keycloak_idp_watch_client_secret") or secrets.token_urlsafe(24),
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
+                        "KEYCLOAK_ADMIN_PASSWORD": existing_or_new("KEYCLOAK_ADMIN_PASSWORD", overrides.get("keycloak_admin_password")),
+                        "KEYCLOAK_DB_PASSWORD": existing_or_new("KEYCLOAK_DB_PASSWORD", overrides.get("keycloak_db_password")),
+                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": existing_or_new("KEYCLOAK_KAFBAT_CLIENT_SECRET"),
+                        "KEYCLOAK_CLI_CLIENT_SECRET": existing_or_new("KEYCLOAK_CLI_CLIENT_SECRET"),
+                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": existing_or_new("KEYCLOAK_IDP_WATCH_CLIENT_SECRET", overrides.get("keycloak_idp_watch_client_secret")),
                     }
                     if overrides.get("ping_client_secret"):
                         entries["PING_KEYCLOAK_CLIENT_SECRET"] = overrides["ping_client_secret"]
@@ -3645,12 +3659,12 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                         "KEYCLOAK_ENABLED": "true",
                         "KEYCLOAK_PUBLIC_URL": public_url,
                         "KAFKA_UI_FQDN": fqdn_val,
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_ADMIN_PASSWORD": overrides.get("keycloak_admin_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_DB_PASSWORD": overrides.get("keycloak_db_password") or secrets.token_urlsafe(24),
-                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_CLI_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": overrides.get("keycloak_idp_watch_client_secret") or secrets.token_urlsafe(24),
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
+                        "KEYCLOAK_ADMIN_PASSWORD": existing_or_new("KEYCLOAK_ADMIN_PASSWORD", overrides.get("keycloak_admin_password")),
+                        "KEYCLOAK_DB_PASSWORD": existing_or_new("KEYCLOAK_DB_PASSWORD", overrides.get("keycloak_db_password")),
+                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": existing_or_new("KEYCLOAK_KAFBAT_CLIENT_SECRET"),
+                        "KEYCLOAK_CLI_CLIENT_SECRET": existing_or_new("KEYCLOAK_CLI_CLIENT_SECRET"),
+                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": existing_or_new("KEYCLOAK_IDP_WATCH_CLIENT_SECRET", overrides.get("keycloak_idp_watch_client_secret")),
                     }
                     if overrides.get("data_fs_uuid"):
                         entries["KAFKA_DATA_FS_UUID"] = str(overrides["data_fs_uuid"]).strip()
@@ -3660,19 +3674,26 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                 if http_port:
                     entries["KAFKA_UI_HTTP_PORT"] = http_port
 
-                # Apply any direct overrides provided
+                # Presets accept only the fields exposed by this wizard. Other
+                # configuration changes go through the configuration editor.
+                allowed_direct_overrides = {
+                    "KAFKA_UI_HTTPS_PORT", "KAFKA_UI_HTTP_PORT",
+                    "KEYCLOAK_ADMIN_GROUP", "KEYCLOAK_VIEWER_GROUP",
+                }
                 for k, v in overrides.items():
                     if k.isupper() and isinstance(v, str):
+                        if k not in allowed_direct_overrides:
+                            self._send_json(400, {"state": "failed", "error": f"Unsupported preset override: {k}"})
+                            return
                         entries[k] = v
 
-                # Stage and validate auth artifacts BEFORE applying/reconciling .env so live
-                # reconciliation never runs against missing runtime.yml / pingfederate-idp.json,
-                # and roll back staged artifacts if config apply fails.
-                stage_err, rollback_fn, post_apply_fn = self._stage_preset_auth_artifacts(
+                # The CLI owns artifact rendering, publication, and forward recovery
+                # under the same filesystem lock as the .env update.
+                preset_err, auth_preset = self._build_preset_auth_request(
                     preset_id, entries, overrides, op_ctx
                 )
-                if stage_err:
-                    self._send_json(400, {"state": "failed", "error": stage_err})
+                if preset_err:
+                    self._send_json(400, {"state": "failed", "error": preset_err})
                     return
 
                 req_payload = {
@@ -3681,22 +3702,14 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     "action": "save",
                     "mode": "entries",
                     "entries": entries,
+                    "auth_preset": auth_preset,
                 }
-                rc, out = self.data_collector.run_config_operation("apply", req_payload, context=op_ctx)
+                rc, out = self.data_collector.run_config_operation("apply", req_payload, context=op_ctx, timeout=900)
                 if rc != 0:
-                    if rollback_fn is not None:
-                        rollback_fn()
-                    status_code = 409 if out.get("error_code") == "stale_revision" else 400
+                    status_code = 409 if (out.get("error_code") in ("stale_revision", "recovery_required")
+                                          or out.get("state") == "recovery_required") else 400
                     self._send_json(status_code, out)
                     return
-
-                if post_apply_fn is not None:
-                    auth_err = post_apply_fn()
-                    if auth_err:
-                        if rollback_fn is not None:
-                            rollback_fn()
-                        self._send_json(400, {"state": "failed", "error": auth_err})
-                        return
 
                 self._send_json(200, out)
             except Exception as ex:
@@ -4177,11 +4190,14 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
     def _build_discovery_ssl_context(
         op_ctx: Optional[OperationContext] = None,
     ) -> ssl.SSLContext:
+        from idp_watch import load_truststore_certificates  # type: ignore[reportMissingImports]
+
         ctx_ssl = ssl.create_default_context()
         ctx_ssl.check_hostname = True
         ctx_ssl.verify_mode = ssl.CERT_REQUIRED
 
         ca_files: List[str] = []
+        trust_dirs_seen: set = set()
         env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
         if env_ca and os.path.isfile(env_ca) and env_ca not in ca_files:
             ca_files.append(env_ca)
@@ -4191,15 +4207,9 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                 if not base or not os.path.isdir(base):
                     continue
                 trust_dir = os.path.join(base, "auth", "keycloak", "truststores")
-                if os.path.isdir(trust_dir):
-                    try:
-                        for name in sorted(os.listdir(trust_dir)):
-                            if name.lower().endswith((".crt", ".pem")):
-                                candidate = os.path.join(trust_dir, name)
-                                if os.path.isfile(candidate) and candidate not in ca_files:
-                                    ca_files.append(candidate)
-                    except OSError:
-                        pass
+                if trust_dir not in trust_dirs_seen:
+                    trust_dirs_seen.add(trust_dir)
+                    load_truststore_certificates(ctx_ssl, trust_dir)
                 server_crt = os.path.join(base, "certs", "server.crt")
                 if os.path.isfile(server_crt) and server_crt not in ca_files:
                     ca_files.append(server_crt)
@@ -4212,211 +4222,71 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         return ctx_ssl
 
     @staticmethod
-    def _stage_preset_auth_artifacts(
+    def _build_preset_auth_request(
         preset_id: str,
         entries: Dict[str, Any],
         overrides: Dict[str, Any],
         op_ctx: OperationContext,
-    ) -> Tuple[Optional[str], Optional[Any], Optional[Any]]:
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Build a pure request; the locked CLI renders and publishes artifacts."""
         if not op_ctx.effective_dir:
-            return None, None, None
-        krate_bin, ws_path = op_ctx.cli_for_action("auth")
-        if not os.path.isfile(krate_bin) or not os.access(krate_bin, os.X_OK):
-            return None, None, None
+            return "Package is not installed yet. Run 'krate install' before modifying configuration.", None
+
+        modes = {
+            "standalone": "standalone",
+            "keycloak_local": "keycloak_local",
+            "keycloak-local": "keycloak_local",
+            "ping_federate": "ping_federate",
+            "ping-federate": "ping_federate",
+            "epc_production": "epc_production",
+            "epc": "epc_production",
+        }
+        mode = modes.get(preset_id)
+        if mode is None:
+            return f"Unsupported authentication preset: {preset_id}", None
+        if mode != "ping_federate":
+            return None, {"mode": mode}
 
         idp_issuer = str(overrides.get("idp_issuer") or "").strip()
-        auth_cfg = str(entries.get("KAFKA_UI_AUTH_CONFIG") or "").strip()
-        idp_plan_path = os.path.join(ws_path, "auth", "keycloak", "pingfederate-idp.json")
-        runtime_path = os.path.join(ws_path, "auth", "ui", "runtime.yml")
-        env_path = os.path.join(ws_path, ".env")
+        if not idp_issuer:
+            return "PingFederate preset requires an IdP Issuer URL (idp_issuer).", None
 
-        if preset_id in ("ping_federate", "ping-federate") and not idp_issuer and not os.path.isfile(idp_plan_path):
-            return (
-                "PingFederate preset requires an IdP Issuer URL (idp_issuer) when auth/keycloak/pingfederate-idp.json is not already present.",
-                None,
-                None,
-            )
+        claim_name = overrides.get("mfa_claim_name")
+        claim_value = overrides.get("mfa_claim_value")
+        mfa_not_asserted = overrides.get("mfa_not_asserted")
+        claim_name_text = claim_name.strip() if isinstance(claim_name, str) else ""
+        claim_value_text = claim_value.strip() if isinstance(claim_value, str) else ""
+        has_name = bool(claim_name_text)
+        has_value = bool(claim_value_text)
+        if has_name != has_value:
+            return "MFA claim name and value must be supplied together.", None
+        if has_name and mfa_not_asserted is True:
+            return "Choose either an MFA claim or MFA enforced at PingFederate.", None
+        if not has_name and mfa_not_asserted is not True:
+            return "Choose an explicit MFA stance: claim name and value, or MFA enforced at PingFederate.", None
 
-        prev_env_bytes: Optional[bytes] = None
-        if os.path.isfile(env_path):
-            try:
-                with open(env_path, "rb") as ef:
-                    prev_env_bytes = ef.read()
-            except OSError:
-                prev_env_bytes = None
-
-        prev_artifacts: Dict[str, Optional[bytes]] = {}
-        for art_path in (runtime_path, idp_plan_path):
-            if os.path.isfile(art_path):
-                try:
-                    with open(art_path, "rb") as af:
-                        prev_artifacts[art_path] = af.read()
-                except OSError:
-                    prev_artifacts[art_path] = None
-            else:
-                prev_artifacts[art_path] = None
-
-        def rollback_artifacts() -> None:
-            for target_path, content in prev_artifacts.items():
-                try:
-                    if content is None:
-                        if os.path.isfile(target_path):
-                            os.remove(target_path)
-                    else:
-                        os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                        with open(target_path, "wb") as rb_out:
-                            rb_out.write(content)
-                except OSError:
-                    pass
-
-        temp_site_file: Optional[str] = None
-        try:
-            if preset_id in ("ping_federate", "ping-federate") and idp_issuer:
-                raw_pub = str(entries.get("KEYCLOAK_PUBLIC_URL") or "https://localhost/identity").strip().rstrip("/")
-                root_pub = raw_pub[: -len("/identity")] if raw_pub.endswith("/identity") else raw_pub
-                issuer_base = idp_issuer.rstrip("/")
-                raw_clusters = overrides.get("clusters")
-                if isinstance(raw_clusters, list) and raw_clusters:
-                    clusters = [str(c).strip() for c in raw_clusters if str(c).strip()]
-                elif getattr(op_ctx, "edition", "kraft") == "epc" or preset_id in ("epc_production", "epc"):
-                    clusters = ["epc-local", "epc-peer"]
-                else:
-                    clusters = [str(entries.get("KAFKA_CLUSTER_NAME") or "krate-kraft")]
-
-                site_payload: Dict[str, Any] = {
-                    "issuer": idp_issuer,
-                    "public_url": root_pub or "https://localhost",
-                    "client_id": str(overrides.get("idp_client_id") or "krate-keycloak").strip() or "krate-keycloak",
-                    "viewer_group": str(
-                        entries.get("KEYCLOAK_VIEWER_GROUP")
-                        or overrides.get("KEYCLOAK_VIEWER_GROUP")
-                        or "KRATE_VIEWERS"
-                    ),
-                    "admin_group": str(
-                        entries.get("KEYCLOAK_ADMIN_GROUP")
-                        or overrides.get("KEYCLOAK_ADMIN_GROUP")
-                        or "KRATE_ADMINS"
-                    ),
-                    "groups_claim": str(overrides.get("groups_claim") or "groups"),
-                    "scopes": ["openid", "profile", "email"],
-                    "clusters": clusters,
-                    "authorization_url": str(
-                        overrides.get("authorization_url")
-                        or overrides.get("authorization_endpoint")
-                        or f"{issuer_base}/as/authorization.oauth2"
-                    ),
-                    "token_url": str(
-                        overrides.get("token_url")
-                        or overrides.get("token_endpoint")
-                        or f"{issuer_base}/as/token.oauth2"
-                    ),
-                    "userinfo_url": str(
-                        overrides.get("userinfo_url")
-                        or overrides.get("userinfo_endpoint")
-                        or f"{issuer_base}/idp/userinfo.openid"
-                    ),
-                    "jwks_url": str(
-                        overrides.get("jwks_url")
-                        or overrides.get("jwks_uri")
-                        or f"{issuer_base}/pf/JWKS"
-                    ),
-                    "mfa_not_asserted": True,
-                }
-                fd, temp_site_file = tempfile.mkstemp(prefix=".krate-preset-site-", suffix=".json", dir=ws_path)
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(site_payload, f, indent=2)
-                for stale_art in (runtime_path, idp_plan_path):
-                    if os.path.isfile(stale_art):
-                        try:
-                            os.remove(stale_art)
-                        except OSError:
-                            pass
-                cmd = [krate_bin, "auth", "configure", temp_site_file]
-            elif auth_cfg == "runtime.yml":
-                cmd = [krate_bin, "auth", "configure", "--force"]
-            elif auth_cfg == "local.yml":
-                cmd = [krate_bin, "auth", "configure", "--local"]
-            else:
-                return None, None, None
-
-            # Temporarily stage candidate .env entries so `krate auth configure` plans
-            # artifacts against the new settings before `krate config apply` reconciles,
-            # then restore original .env bytes so `config apply` sees the expected revision.
-            try:
-                cur_map: Dict[str, str] = {}
-                if os.path.isfile(env_path):
-                    with open(env_path, "r", encoding="utf-8", errors="replace") as ef:
-                        for raw_line in ef:
-                            stripped = raw_line.strip()
-                            if stripped and not stripped.startswith("#") and "=" in stripped:
-                                k_env, v_env = stripped.split("=", 1)
-                                cur_map[k_env.strip()] = v_env.strip().strip("'\"")
-                cur_map.update({k: str(v) for k, v in entries.items() if v is not None})
-                staged_lines = [f"{k}={v}" for k, v in cur_map.items()]
-                with open(env_path, "w", encoding="utf-8") as env_out:
-                    env_out.write("\n".join(staged_lines) + "\n")
-                os.chmod(env_path, 0o600)
-            except OSError:
-                pass
-
-            res: Optional[subprocess.CompletedProcess] = None
-            try:
-                direct_ok, sg_needed = check_docker_socket_permission()
-                if not direct_ok and sg_needed:
-                    cmd = ["sg", "docker", "-c", shlex.join(cmd)]
-                res = subprocess.run(
-                    cmd,
-                    cwd=ws_path,
-                    env=op_ctx.subprocess_env(),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-            finally:
-                try:
-                    if prev_env_bytes is None:
-                        if os.path.isfile(env_path):
-                            os.remove(env_path)
-                    else:
-                        with open(env_path, "wb") as rf:
-                            rf.write(prev_env_bytes)
-                except OSError:
-                    pass
-
-            if res is None or res.returncode != 0:
-                rollback_artifacts()
-                err_detail = (
-                    (res.stderr or res.stdout or f"krate auth configure failed (exit {res.returncode})").strip()
-                    if res is not None
-                    else "krate auth configure failed"
-                )
-                return (
-                    err_detail,
-                    None,
-                    None,
-                )
-            return None, rollback_artifacts, None
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            rollback_artifacts()
-            return str(exc), None, None
-        finally:
-            if temp_site_file and os.path.exists(temp_site_file):
-                try:
-                    os.remove(temp_site_file)
-                except OSError:
-                    pass
-
-    @staticmethod
-    def _configure_preset_auth_artifacts(
-        preset_id: str,
-        entries: Dict[str, Any],
-        overrides: Dict[str, Any],
-        op_ctx: OperationContext,
-    ) -> Optional[str]:
-        err, _, _ = KrateUIHandler._stage_preset_auth_artifacts(preset_id, entries, overrides, op_ctx)
-        return err
+        raw_pub = str(entries.get("KEYCLOAK_PUBLIC_URL") or "").strip().rstrip("/")
+        root_pub = raw_pub[:-len("/identity")] if raw_pub.endswith("/identity") else raw_pub
+        issuer_base = idp_issuer.rstrip("/")
+        site: Dict[str, Any] = {
+            "issuer": idp_issuer,
+            "public_url": root_pub,
+            "client_id": str(overrides.get("idp_client_id") or "krate-keycloak").strip() or "krate-keycloak",
+            "viewer_group": str(entries.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS"),
+            "admin_group": str(entries.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS"),
+            "groups_claim": str(overrides.get("groups_claim") or "groups"),
+            "scopes": ["openid", "profile", "email"],
+            "authorization_url": str(overrides.get("authorization_url") or overrides.get("authorization_endpoint") or f"{issuer_base}/as/authorization.oauth2"),
+            "token_url": str(overrides.get("token_url") or overrides.get("token_endpoint") or f"{issuer_base}/as/token.oauth2"),
+            "userinfo_url": str(overrides.get("userinfo_url") or overrides.get("userinfo_endpoint") or f"{issuer_base}/idp/userinfo.openid"),
+            "jwks_url": str(overrides.get("jwks_url") or overrides.get("jwks_uri") or f"{issuer_base}/pf/JWKS"),
+        }
+        if has_name:
+            site["mfa_claim_name"] = claim_name_text
+            site["mfa_claim_value"] = claim_value_text
+        else:
+            site["mfa_not_asserted"] = True
+        return None, {"mode": mode, "site": site}
 
     # --- SSE Streaming Handler ---
     def _handle_sse_stream(self, job_id: str, query: dict) -> None:

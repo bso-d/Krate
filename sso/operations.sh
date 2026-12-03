@@ -529,11 +529,11 @@ _reconcile_config_service() {
     if [[ "$reason" == "auth_transition" ]]; then
       mon_any_cid="$(docker ps -aq --filter "label=com.docker.compose.project=$proj" 2>/dev/null | head -1 || true)"
       if [[ -n "$mon_cid" || -n "$mon_any_cid" || -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; then
-        cmd_monitor up >&2
+        "$SCRIPT_DIR/krate" monitor up >&2 || return $?
       fi
     else
       [[ -n "$mon_cid" ]] || return 0
-      monitor_compose up -d --pull never --no-build --no-deps "$svc" >&2
+      monitor_compose up -d --pull never --no-build --no-deps "$svc" >&2 || return $?
     fi
   else
     local cl_cid
@@ -546,13 +546,15 @@ _reconcile_config_service() {
     fi
     if [[ "$reason" == "auth_transition" && ( "$svc" == "kafka-ui" || "$svc" == "proxy" ) ]]; then
       if [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" && ! -f "$SCRIPT_DIR/auth/ui/runtime.yml" ]]; then
-        ( set -eo pipefail; _orig_cmd_auth configure ) >&2
+        # This function is called under `if !`, which disables errexit in its
+        # subshells. A fresh CLI process must own the auth call's exit status.
+        "$SCRIPT_DIR/krate" auth configure >&2 || return $?
       fi
-      ( set -eo pipefail; _orig_cmd_auth apply ) >&2
+      "$SCRIPT_DIR/krate" auth apply >&2 || return $?
     elif [[ "$svc" == "keycloak" || "$svc" == "keycloak-db" ]]; then
-      identity_compose up -d --pull never --no-build --no-deps "$svc" >&2
+      identity_compose up -d --pull never --no-build --no-deps "$svc" >&2 || return $?
     else
-      compose_cmd up -d --pull never --no-build --no-deps "$svc" >&2
+      compose_cmd up -d --pull never --no-build --no-deps "$svc" >&2 || return $?
     fi
   fi
 }
@@ -603,6 +605,34 @@ _execute_staged_config_work() {
           _ops_py config-exec-helper "${common_args[@]}" --action step --step "write_${arg1}" --status failed --error "$err_msg"
           return 1
         fi
+        ;;
+      RENDER_AUTH)
+        _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status applying >/dev/null || return 1
+        if ! _ops_py config-exec-helper "${common_args[@]}" --action render-auth; then
+          err_msg="Failed rendering authentication artifacts"
+          if [[ "$emit_json" == "true" ]]; then
+            _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status failed --error "$err_msg"
+          else
+            _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status failed --error "$err_msg" >/dev/null
+            err "$err_msg"
+          fi
+          return 1
+        fi
+        _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status succeeded >/dev/null || return 1
+        ;;
+      IDENTITY_UP)
+        _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status applying >/dev/null || return 1
+        if ! "$SCRIPT_DIR/krate" identity up >&2; then
+          err_msg="Failed reconciling the identity stack"
+          if [[ "$emit_json" == "true" ]]; then
+            _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg"
+          else
+            _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg" >/dev/null
+            err "$err_msg"
+          fi
+          return 1
+        fi
+        _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status succeeded >/dev/null || return 1
         ;;
       RECONCILE)
         local step_id="reconcile_${arg1}_${arg2}"
@@ -989,7 +1019,8 @@ cmd_auth() {
   fi
   _orig_cmd_auth "$@"
   local rc=$?
-  if [[ $rc -eq 0 && "$sub" == "apply" ]]; then
+  if [[ $rc -eq 0 && "$sub" == "apply" ]] \
+      && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
     local -a common_args=()
     mapfile -t common_args < <(_ops_common_args)
     _ops_py config-clear-pending "${common_args[@]}" --scope cluster >/dev/null 2>&1 || true
@@ -1028,7 +1059,8 @@ cmd_monitor() {
       operation_lock "monitor-up"
       _orig_cmd_monitor "$@"
       local rc=$?
-      if [[ $rc -eq 0 ]]; then
+      if [[ $rc -eq 0 ]] \
+          && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
         local -a common_args=()
         mapfile -t common_args < <(_ops_common_args)
         _ops_py config-clear-pending "${common_args[@]}" --scope monitoring >/dev/null 2>&1 || true

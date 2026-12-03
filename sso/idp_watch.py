@@ -71,40 +71,42 @@ def check_target_allowed(url, allowed_authorities):
         raise PermissionError(f'Target {parsed.netloc} not in allowlisted authorities: {sorted(allowed_authorities)}')
 
 
-def build_ssl_context(truststore_dir):
-    """Build SSLContext loading PEM, CRT, and PKCS12 certificates from truststores directory."""
-    ctx = ssl.create_default_context()
+def load_truststore_certificates(ctx, truststore_dir):
+    """Load the deployed recursive PEM/CRT and passwordless PKCS12 trust inventory."""
     path = Path(truststore_dir)
     certs_loaded = 0
-    if path.is_dir():
-        for cert_file in sorted(path.rglob('*')):
-            if not cert_file.is_file():
-                continue
-            suffix = cert_file.suffix.lower()
+    if not path.is_dir():
+        return certs_loaded
+    for cert_file in sorted(path.rglob('*')):
+        if not cert_file.is_file():
+            continue
+        suffix = cert_file.suffix.lower()
+        try:
             if suffix in ('.pem', '.crt'):
-                try:
-                    ctx.load_verify_locations(cafile=str(cert_file))
-                    certs_loaded += 1
-                except Exception as exc:
-                    sys.stderr.write(f'Warning: could not load cert {cert_file}: {exc}\n')
+                ctx.load_verify_locations(cafile=str(cert_file))
+                certs_loaded += 1
             elif suffix in ('.p12', '.pfx', '.pkcs12'):
-                try:
-                    proc = subprocess.run(
-                        ['openssl', 'pkcs12', '-in', str(cert_file), '-nokeys', '-passin', 'pass:'],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        check=False,
-                    )
-                    if proc.returncode == 0 and '-----BEGIN CERTIFICATE-----' in proc.stdout:
-                        ctx.load_verify_locations(cadata=proc.stdout)
-                        certs_loaded += 1
-                    else:
-                        ctx.load_verify_locations(cafile=str(cert_file))
-                        certs_loaded += 1
-                except Exception as exc:
-                    sys.stderr.write(f'Warning: could not load PKCS12 truststore {cert_file}: {exc}\n')
+                proc = subprocess.run(
+                    ['openssl', 'pkcs12', '-in', str(cert_file), '-nokeys', '-passin', 'pass:'],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0 or '-----BEGIN CERTIFICATE-----' not in proc.stdout:
+                    raise ValueError('passwordless PKCS12 certificate extraction failed')
+                ctx.load_verify_locations(cadata=proc.stdout)
+                certs_loaded += 1
+        except (OSError, ValueError, ssl.SSLError) as exc:
+            sys.stderr.write(f'Warning: could not load truststore {cert_file}: {exc}\n')
+    return certs_loaded
+
+
+def build_ssl_context(truststore_dir):
+    """Build the watcher SSL context from the deployed truststore inventory."""
+    ctx = ssl.create_default_context()
+    certs_loaded = load_truststore_certificates(ctx, truststore_dir)
     return ctx, certs_loaded
 
 

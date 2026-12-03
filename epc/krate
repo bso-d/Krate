@@ -716,37 +716,7 @@ ensure_ping_secret() {
 # has one beside the CLI (EPC; Spring placeholders resolved from .env), else
 # from the Compose file's KAFKA_CLUSTERS_<n>_NAME entries. One name per line.
 ui_clusters() {
-  python3 - "$SCRIPT_DIR/kafbat.yml" "$COMPOSE_FILE" "$ENV_FILE" <<'PY'
-import os, re, sys
-kafbat, compose, env_file = sys.argv[1:4]
-env = {}
-for line in open(env_file):
-    key, sep, value = line.strip().partition('=')
-    if sep and not key.startswith('#'):
-        env[key.strip()] = value.strip().strip('"\'')
-if os.path.isfile(kafbat):
-    # Only the items of kafka.clusters count: track indentation so a `- name:` inside a
-    # cluster's own lists (schema registry, connect, ksqldb) is not taken for a cluster.
-    names, in_clusters, item_indent = [], False, None
-    for line in open(kafbat):
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if re.match(r'^\s*clusters:\s*$', line):
-            in_clusters, clusters_indent, item_indent = True, indent, None
-            continue
-        if in_clusters:
-            if indent <= clusters_indent:
-                in_clusters = False
-                continue
-            m = re.match(r'^\s*-\s*name:\s*"?([^"\n]+?)"?\s*$', line)
-            if m and (item_indent is None or indent == item_indent):
-                item_indent = indent
-                names.append(re.sub(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}', lambda x: env.get(x.group(1)) or x.group(2) or '', m.group(1)))
-else:
-    names = re.findall(r'^\s*KAFKA_CLUSTERS_\d+_NAME:\s*"?([^"\n]+?)"?\s*$', open(compose).read(), re.M)
-print('\n'.join(names))
-PY
+  python3 "$(sso_dir)/identity.py" ui-clusters --edition-dir "$SCRIPT_DIR" --env-file "$ENV_FILE"
 }
 
 # Derived .env values and the certificate check shared by both configure paths.
@@ -1450,8 +1420,8 @@ print(json.dumps({"redirectUris": sorted(client.get("redirectUris", [])), "webOr
 }
 
 # Realm policy the plan states and Keycloak's import never revisits (an import
-# only creates a realm; a backup restores the old realm): otpPolicyLookAheadWindow
-# and the required actions' enabled/defaultAction. A realm created before the plan
+# only creates a realm; a backup restores the old realm): token/session lifetimes,
+# otpPolicyLookAheadWindow and the required actions' enabled/defaultAction. A realm created before the plan
 # stated them keeps the class default window 0, which refuses a TOTP code typed
 # across the 30-second boundary, and CONFIGURE_TOTP as a default action, which
 # a user PingFederate brokers in would be asked for too. A required action is
@@ -1459,19 +1429,44 @@ print(json.dumps({"redirectUris": sorted(client.get("redirectUris", [])), "webOr
 # replaces the representation and wipes alias and name). $1 names the command
 # for the journal.
 identity_reconcile_realm_policy() {
-  local plan="$SCRIPT_DIR/auth/keycloak/krate-realm.json" wanted current line alias actions
-  wanted="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["otpPolicyLookAheadWindow"])' "$plan")" \
-    || die "Cannot read otpPolicyLookAheadWindow from $plan"
-  [[ "$wanted" =~ ^[0-9]+$ ]] || die "$plan: otpPolicyLookAheadWindow must be a whole number"
+  local plan="$SCRIPT_DIR/auth/keycloak/krate-realm.json" current line alias actions policy_updates readback readback_diff
+  local policy_diff_script='
+import json, sys
+fields = ("accessTokenLifespan", "ssoSessionIdleTimeout", "ssoSessionMaxLifespan", "otpPolicyLookAheadWindow")
+plan = json.load(open(sys.argv[1]))
+live = json.load(sys.stdin)
+if not isinstance(live, dict):
+    raise ValueError("Keycloak realm response must be a JSON object")
+for key in fields:
+    wanted = plan[key]
+    minimum = 0 if key == "otpPolicyLookAheadWindow" else 1
+    if type(wanted) is not int or wanted < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum} in the realm plan")
+    if live.get(key) != wanted:
+        print(f"{key}={wanted}")
+'
+  local -a policy_args=()
   kcadm_login master user "$(env_value KEYCLOAK_ADMIN_USER)" "$(env_value KEYCLOAK_ADMIN_PASSWORD)" || die "admin login failed"
-  current="$(kcadm -- get "realms/$IDENTITY_REALM" --fields otpPolicyLookAheadWindow --format csv --noquotes)" \
+  current="$(kcadm -- get "realms/$IDENTITY_REALM" --fields accessTokenLifespan,ssoSessionIdleTimeout,ssoSessionMaxLifespan,otpPolicyLookAheadWindow)" \
     || die "Keycloak query failed"
-  if [[ "$current" != "$wanted" ]]; then
-    kcadm -- update "realms/$IDENTITY_REALM" -s "otpPolicyLookAheadWindow=$wanted" \
+  policy_updates="$(printf '%s\n' "$current" | python3 -c "$policy_diff_script" "$plan")" \
+    || die "Cannot compare Keycloak realm policy with $plan"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    policy_args+=(-s "$line")
+  done <<< "$policy_updates"
+  if (( ${#policy_args[@]} )); then
+    kcadm -- update "realms/$IDENTITY_REALM" "${policy_args[@]}" \
       || die "Keycloak refused the realm policy update"
+    readback="$(kcadm -- get "realms/$IDENTITY_REALM" --fields accessTokenLifespan,ssoSessionIdleTimeout,ssoSessionMaxLifespan,otpPolicyLookAheadWindow)" \
+      || die "Keycloak realm policy readback failed"
+    readback_diff="$(printf '%s\n' "$readback" | python3 -c "$policy_diff_script" "$plan")" \
+      || die "Cannot compare Keycloak realm policy readback with $plan"
+    [[ -z "$readback_diff" ]] \
+      || die "Keycloak realm policy readback differs from $plan"
     identity_journal "${1:-up}" reconciled "realm policy"
     IDENTITY_CHANGED=true
-    ok "Realm $IDENTITY_REALM: OTP look-ahead window set to $wanted step(s) from the realm plan"
+    ok "Realm $IDENTITY_REALM: token, session and OTP look-ahead window policy updated from the realm plan"
   fi
   # Each planned required action: `alias enabled defaultAction` as the plan states it.
   actions="$(python3 -c '

@@ -727,6 +727,59 @@ def _save_applied_state(effective_dir: str, state: Dict[str, Any]) -> None:
     _atomic_write_json(path, state, mode=0o600)
 
 
+AUTH_ARTIFACTS = ("ui/runtime.yml", "keycloak/pingfederate-idp.json")
+
+
+def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, str]) -> Dict[str, Any]:
+    """Render a preset from candidate values before any live file is changed."""
+    if not isinstance(preset, dict):
+        raise ValueError("auth_preset must be an object")
+    mode = preset.get("mode")
+    if mode not in ("standalone", "keycloak_local", "ping_federate", "epc_production"):
+        raise ValueError("auth_preset.mode is not a supported authentication preset")
+    expected_auth = "local.yml" if mode == "standalone" else "runtime.yml"
+    if candidate_env.get("KAFKA_UI_AUTH_CONFIG") != expected_auth:
+        raise ValueError(f"{mode} requires KAFKA_UI_AUTH_CONFIG={expected_auth}")
+    if candidate_env.get("KEYCLOAK_ENABLED") != ("false" if mode == "standalone" else "true"):
+        raise ValueError(f"{mode} has an inconsistent KEYCLOAK_ENABLED setting")
+
+    if mode == "standalone":
+        return {"mode": mode, "write": {}, "remove": list(AUTH_ARTIFACTS)}
+
+    import identity  # Loaded from the same packaged sso directory as this CLI helper.
+
+    clusters = identity.ui_cluster_names(ws["effective_dir"], candidate_env)
+    if mode == "ping_federate":
+        site = preset.get("site")
+        if not isinstance(site, dict):
+            raise ValueError("PingFederate preset requires an IdP issuer and MFA stance to render current authentication plans")
+        site = dict(site)
+        site["clusters"] = clusters
+        public_url = candidate_env.get("KEYCLOAK_PUBLIC_URL", "").rstrip("/")
+        root_url = public_url[:-len("/identity")] if public_url.endswith("/identity") else public_url
+        if site.get("public_url", "").rstrip("/") != root_url:
+            raise ValueError("PingFederate public_url must match the candidate KEYCLOAK_PUBLIC_URL")
+        spec = importlib.util.spec_from_file_location(
+            "krate_configure_dual", os.path.join(os.path.dirname(__file__), "configure-dual.py")
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Packaged PingFederate renderer is unavailable")
+        dual = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dual)
+        rendered = dual.configs(site, candidate_env)
+        for name, data in rendered.items():
+            identity.assert_redacted(json.dumps(data), candidate_env, name)
+        return {"mode": mode, "write": rendered, "remove": []}
+
+    rendered_runtime = identity.runtime(identity.runtime_settings(candidate_env, clusters))
+    identity.assert_redacted(json.dumps(rendered_runtime), candidate_env, "ui/runtime.yml")
+    return {
+        "mode": mode,
+        "write": {"ui/runtime.yml": rendered_runtime},
+        "remove": ["keycloak/pingfederate-idp.json"],
+    }
+
+
 def build_config_plan(
     ws: Dict[str, Any],
     request: Dict[str, Any],
@@ -875,6 +928,60 @@ def build_config_plan(
             if not any(x["project"] == it["project"] and x["service"] == it["service"] for x in affected_services):
                 affected_services.append(it)
 
+    auth_artifacts = None
+    identity_up_required = False
+    if "auth_preset" in request:
+        if target != ".env":
+            return 1, {
+                "schema_version": SCHEMA_VERSION,
+                "state": "failed",
+                "error_code": "invalid_target",
+                "error": "Authentication presets can only update .env",
+                "effective_dir": effective_dir,
+            }
+        try:
+            auth_artifacts = _plan_auth_preset(ws, request["auth_preset"], candidate_map)
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            return 1, {
+                "schema_version": SCHEMA_VERSION,
+                "state": "failed",
+                "error_code": "validation_failed",
+                "error": str(exc),
+                "effective_dir": effective_dir,
+            }
+        if state_head == "existing" and auth_artifacts["mode"] != "standalone":
+            import identity
+
+            realm_path = os.path.join(effective_dir, "auth", "keycloak", "krate-realm.json")
+            prior_realm = _read_json_file(realm_path)
+            try:
+                current_groups = identity.group_names(cur_env)
+                candidate_groups = identity.group_names(candidate_map)
+                desired_realm = identity.realm(identity.settings(candidate_map))
+            except ValueError as exc:
+                return 1, {
+                    "schema_version": SCHEMA_VERSION,
+                    "state": "failed",
+                    "error_code": "validation_failed",
+                    "error": str(exc),
+                    "effective_dir": effective_dir,
+                }
+            if current_groups != candidate_groups or (
+                prior_realm and prior_realm.get("groups") != desired_realm.get("groups")
+            ):
+                return 1, {
+                    "schema_version": SCHEMA_VERSION,
+                    "state": "failed",
+                    "error_code": "validation_failed",
+                    "error": "An existing Keycloak realm cannot rename its groups through a preset. Rename the groups in Keycloak first or keep the current group names.",
+                    "effective_dir": effective_dir,
+                }
+            identity_up_required = prior_realm != desired_realm
+        merge_affected([
+            {"project": cluster_project, "service": "kafka-ui", "reason": "auth_transition"},
+            {"project": cluster_project, "service": "proxy", "reason": "auth_transition"},
+        ])
+
     for key in all_keys:
         cur_val = current_target_map.get(key)
         new_val = candidate_map.get(key)
@@ -970,6 +1077,10 @@ def build_config_plan(
         steps.append({"step": "verify_identity_admin", "status": "planned"})
     if file_updates or removed_keys:
         steps.append({"step": f"write_{target}", "status": "planned"})
+    if auth_artifacts is not None:
+        steps.append({"step": "render_auth", "status": "planned"})
+    if identity_up_required:
+        steps.append({"step": "identity_up", "status": "planned"})
     for svc in affected_services:
         if svc["reason"] != "credential_rotation":
             steps.append({"step": f"reconcile_{svc['project']}_{svc['service']}", "status": "planned"})
@@ -990,6 +1101,8 @@ def build_config_plan(
             "file_updates": file_updates,
             "removed_keys": removed_keys,
             "candidate_map": candidate_map,
+            "auth_artifacts": auth_artifacts,
+            "identity_up_required": identity_up_required,
         },
     }
     return 0, plan_payload
@@ -1094,7 +1207,7 @@ def _cmd_config_stage_apply(args: argparse.Namespace) -> int:
     changes = plan.get("changes", [])
     affected_services = plan.get("affected_services", [])
 
-    if not changes and not affected_services:
+    if not changes and not affected_services and internal.get("auth_artifacts") is None:
         noop_out = _strip_internal(plan)
         noop_out["state"] = "succeeded"
         sys.stdout.write(json.dumps(noop_out, indent=2) + "\n")
@@ -1121,6 +1234,8 @@ def _cmd_config_stage_apply(args: argparse.Namespace) -> int:
             "rotation_targets": internal.get("rotation_targets", {}),
             "file_updates": internal.get("file_updates", {}),
             "removed_keys": internal.get("removed_keys", []),
+            "auth_artifacts": internal.get("auth_artifacts"),
+            "identity_up_required": internal.get("identity_up_required", False),
             "completed_steps": [],
             "error": None,
         }
@@ -1199,6 +1314,10 @@ def _cmd_config_exec_helper(args: argparse.Namespace) -> int:
                 sys.stdout.write(f"ROTATE\t{key}\n")
         if (rec_data.get("file_updates") or rec_data.get("removed_keys")) and "write_files" not in completed:
             sys.stdout.write(f"WRITE_FILES\t{rec_data.get('target', '.env')}\n")
+        if rec_data.get("auth_artifacts") is not None and "render_auth" not in completed:
+            sys.stdout.write("RENDER_AUTH\n")
+        if rec_data.get("identity_up_required") and "identity_up" not in completed:
+            sys.stdout.write("IDENTITY_UP\n")
         for svc in rec_data.get("affected_services") or []:
             proj = svc.get("project", "")
             s_name = svc.get("service", "")
@@ -1235,6 +1354,31 @@ def _cmd_config_exec_helper(args: argparse.Namespace) -> int:
             if st.get("step") == f"write_{target}":
                 st["status"] = "succeeded"
         _atomic_write_json(rec_file, rec_data, mode=0o600)
+        return 0
+
+    if sub_action == "render-auth":
+        artifacts = rec_data.get("auth_artifacts")
+        if not isinstance(artifacts, dict):
+            return 1
+        if ((rec_data.get("file_updates") or rec_data.get("removed_keys"))
+                and "write_files" not in (rec_data.get("completed_steps") or [])):
+            return 1
+        write_map = artifacts.get("write") or {}
+        remove_list = artifacts.get("remove") or []
+        if (not isinstance(write_map, dict) or not isinstance(remove_list, list)
+                or any(name not in AUTH_ARTIFACTS for name in write_map)
+                or any(name not in AUTH_ARTIFACTS for name in remove_list)
+                or set(write_map).intersection(remove_list)):
+            return 1
+        auth_dir = os.path.join(effective_dir, "auth")
+        for name in AUTH_ARTIFACTS:
+            path = os.path.join(auth_dir, name)
+            if name in write_map:
+                if not isinstance(write_map[name], dict):
+                    return 1
+                _atomic_write_json(path, write_map[name], mode=0o644)
+            elif name in remove_list and os.path.isfile(path):
+                os.unlink(path)
         return 0
 
     if sub_action == "step":
@@ -2829,7 +2973,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exec = sub.add_parser("config-exec-helper", help="Internal step execution helper for config apply and recover")
     _add_common_ws_args(p_exec)
-    p_exec.add_argument("--action", required=True, choices=("list-work", "stage-rotation-input", "write-files", "step", "finalize"))
+    p_exec.add_argument("--action", required=True, choices=("list-work", "stage-rotation-input", "write-files", "render-auth", "step", "finalize"))
     p_exec.add_argument("--key", default=None)
     p_exec.add_argument("--out-file", default=None)
     p_exec.add_argument("--step", default=None)
