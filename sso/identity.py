@@ -423,8 +423,6 @@ def ui_cluster_names(edition_dir, env):
     """
     edition_dir = Path(edition_dir)
     kafbat_path = edition_dir / 'kafbat.yml'
-    names = []
-
     if kafbat_path.is_file():
         kafka_indent = None
         clusters_indent = None
@@ -478,7 +476,7 @@ def ui_cluster_names(edition_dir, env):
                 raw = raw[1:end_quote]
         else:
             raw = raw.split(' #', 1)[0].strip()
-        return placeholder.sub(lambda match: str(env.get(match.group(1)) or match.group(2) or ''), raw)
+        return placeholder.sub(lambda placeholder_match: str(env.get(placeholder_match.group(1)) or placeholder_match.group(2) or ''), raw)
 
     return cluster_names([resolve(raw) for raw in names])
 

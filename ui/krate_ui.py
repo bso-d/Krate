@@ -3593,10 +3593,10 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(existing_env, dict):
                     existing_env = {}
 
-                def existing_or_new(key: str, requested: Any = None) -> str:
+                def existing_or_new(env_key: str, requested: Any = None) -> str:
                     if isinstance(requested, str) and requested:
                         return requested
-                    current = existing_env.get(key)
+                    current = existing_env.get(env_key)
                     if isinstance(current, str) and current and current != "REPLACE_ME":
                         return current
                     return secrets.token_urlsafe(24)
@@ -4227,7 +4227,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         entries: Dict[str, Any],
         overrides: Dict[str, Any],
         op_ctx: OperationContext,
-    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    ) -> Tuple[Optional[str], Optional[dict]]:
         """Build a pure request; the locked CLI renders and publishes artifacts."""
         if not op_ctx.effective_dir:
             return "Package is not installed yet. Run 'krate install' before modifying configuration.", None
