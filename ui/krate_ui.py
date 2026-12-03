@@ -4264,8 +4264,8 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                             os.remove(target_path)
                     else:
                         os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                        with open(target_path, "wb") as wf:
-                            wf.write(content)
+                        with open(target_path, "wb") as rb_out:
+                            rb_out.write(content)
                 except OSError:
                     pass
 
@@ -4354,12 +4354,13 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                                 cur_map[k_env.strip()] = v_env.strip().strip("'\"")
                 cur_map.update({k: str(v) for k, v in entries.items() if v is not None})
                 staged_lines = [f"{k}={v}" for k, v in cur_map.items()]
-                with open(env_path, "w", encoding="utf-8") as wf:
-                    wf.write("\n".join(staged_lines) + "\n")
+                with open(env_path, "w", encoding="utf-8") as env_out:
+                    env_out.write("\n".join(staged_lines) + "\n")
                 os.chmod(env_path, 0o600)
             except OSError:
                 pass
 
+            res: Optional[subprocess.CompletedProcess] = None
             try:
                 direct_ok, sg_needed = check_docker_socket_permission()
                 if not direct_ok and sg_needed:
@@ -4384,10 +4385,15 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
 
-            if res.returncode != 0:
+            if res is None or res.returncode != 0:
                 rollback_artifacts()
+                err_detail = (
+                    (res.stderr or res.stdout or f"krate auth configure failed (exit {res.returncode})").strip()
+                    if res is not None
+                    else "krate auth configure failed"
+                )
                 return (
-                    (res.stderr or res.stdout or f"krate auth configure failed (exit {res.returncode})").strip(),
+                    err_detail,
                     None,
                     None,
                 )

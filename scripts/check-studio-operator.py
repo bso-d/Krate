@@ -17,7 +17,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from urllib.parse import urlsplit
 import urllib.request
 
@@ -444,19 +444,31 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
 
                 token = 'test-token-' + 'a' * 32
                 srv = krate_ui.KrateStudioServer(host='127.0.0.1', port=0, workspace_path=str(ws), bootstrap_token=token)
-                srv.httpd = HTTPServer(('127.0.0.1', 0), krate_ui.KrateUIHandler)
+                srv.httpd = ThreadingHTTPServer(('127.0.0.1', 0), krate_ui.KrateUIHandler)
                 port = srv.httpd.server_address[1]
                 worker = threading.Thread(target=srv.httpd.serve_forever, daemon=True)
                 worker.start()
+
+                def post_req(req_path, req_body, req_headers):
+                    c = HTTPConnection('127.0.0.1', port, timeout=15)
+                    try:
+                        c.request('POST', req_path, json.dumps(req_body), req_headers)
+                        resp_obj = c.getresponse()
+                        raw_bytes = resp_obj.read()
+                        return resp_obj.status, dict(resp_obj.getheaders()), raw_bytes
+                    finally:
+                        c.close()
+
                 try:
-                    conn = HTTPConnection('127.0.0.1', port, timeout=5)
-                    conn.request('POST', '/api/v1/auth/bootstrap', json.dumps({'token': token}),
-                                 {'Content-Type': 'application/json'})
-                    resp = conn.getresponse()
-                    self.assertEqual(resp.status, 200)
-                    csrf = json.loads(resp.read())['csrf_token']
+                    st_boot, boot_hdrs, boot_body = post_req(
+                        '/api/v1/auth/bootstrap',
+                        {'token': token},
+                        {'Content-Type': 'application/json'},
+                    )
+                    self.assertEqual(st_boot, 200)
+                    csrf = json.loads(boot_body)['csrf_token']
                     cookie = http.cookies.SimpleCookie()
-                    cookie.load(resp.getheader('Set-Cookie', ''))
+                    cookie.load(boot_hdrs.get('Set-Cookie', ''))
                     sid = cookie[krate_ui.SESSION_COOKIE_NAME].value
                     headers = {
                         'Content-Type': 'application/json',
@@ -464,46 +476,40 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
                         krate_ui.CSRF_HEADER_NAME: csrf,
                     }
 
-                    # Active mutation blocks config/apply, config/draft, config/recover, and presets/apply with 409,
-                    # while read-only config/plan still succeeds (200).
-                    with patch.object(srv.workspace_mgr, 'has_active_mutation', return_value=(True, 'job-123')):
-                        for path, body in (
-                            ('/api/v1/config/apply', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}),
-                            ('/api/v1/config/draft', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}),
-                            ('/api/v1/config/recover', {}),
-                            ('/api/v1/presets/apply', {'preset_id': 'standalone'}),
-                        ):
-                            conn.request('POST', path, json.dumps(body), headers)
-                            r = conn.getresponse()
-                            r.read()
-                            self.assertEqual(r.status, 409, f'{path} must return 409 during active mutation')
+                    with patch.object(krate_ui, 'check_docker_socket_permission', return_value=(True, False)):
+                        # Active mutation blocks config/apply, config/draft, config/recover, and presets/apply with 409,
+                        # while read-only config/plan still succeeds (200).
+                        with patch.object(srv.workspace_mgr, 'has_active_mutation', return_value=(True, 'job-123')):
+                            for path, body in (
+                                ('/api/v1/config/apply', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}),
+                                ('/api/v1/config/draft', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}),
+                                ('/api/v1/config/recover', {}),
+                                ('/api/v1/presets/apply', {'preset_id': 'standalone'}),
+                            ):
+                                r_st, _, _ = post_req(path, body, headers)
+                                self.assertEqual(r_st, 409, f'{path} must return 409 during active mutation')
 
-                        conn.request('POST', '/api/v1/config/plan', json.dumps({'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}), headers)
-                        r_plan = conn.getresponse()
-                        r_plan.read()
-                        self.assertEqual(r_plan.status, 200)
+                            r_plan_st, _, _ = post_req('/api/v1/config/plan', {'key': 'KAFKA_UI_FQDN', 'value': 'a.test'}, headers)
+                            self.assertEqual(r_plan_st, 200)
 
-                    # Presets apply for ping_federate delegates to krate auth configure with temporary site JSON
-                    conn.request(
-                        'POST',
-                        '/api/v1/presets/apply',
-                        json.dumps({
-                            'preset_id': 'ping_federate',
-                            'overrides': {
-                                'fqdn': 'krate.example.test',
-                                'KAFKA_UI_HTTPS_PORT': '8443',
-                                'KAFKA_UI_HTTP_PORT': '8080',
-                                'idp_issuer': 'https://ping.example.test',
-                                'idp_client_id': 'custom-client',
-                                'KEYCLOAK_ADMIN_GROUP': 'ADMINS_PF',
-                                'KEYCLOAK_VIEWER_GROUP': 'VIEWERS_PF',
+                        # Presets apply for ping_federate delegates to krate auth configure with temporary site JSON
+                        r_pf_st, _, _ = post_req(
+                            '/api/v1/presets/apply',
+                            {
+                                'preset_id': 'ping_federate',
+                                'overrides': {
+                                    'fqdn': 'krate.example.test',
+                                    'KAFKA_UI_HTTPS_PORT': '8443',
+                                    'KAFKA_UI_HTTP_PORT': '8080',
+                                    'idp_issuer': 'https://ping.example.test',
+                                    'idp_client_id': 'custom-client',
+                                    'KEYCLOAK_ADMIN_GROUP': 'ADMINS_PF',
+                                    'KEYCLOAK_VIEWER_GROUP': 'VIEWERS_PF',
+                                },
                             },
-                        }),
-                        headers,
-                    )
-                    r_pf = conn.getresponse()
-                    r_pf.read()
-                    self.assertEqual(r_pf.status, 200)
+                            headers,
+                        )
+                        self.assertEqual(r_pf_st, 200)
                     self.assertTrue((ws / 'captured-site.json').is_file())
                     site_doc = json.loads((ws / 'captured-site.json').read_text())
                     self.assertEqual(site_doc['issuer'], 'https://ping.example.test')
@@ -526,7 +532,6 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
                     self.assertIn('keycloak/pingfederate-idp.json', dual_out)
                     # Temporary site file must be cleaned up
                     self.assertEqual(list(ws.glob('.krate-preset-site-*.json')), [])
-                    conn.close()
                 finally:
                     srv.httpd.shutdown()
                     srv.httpd.server_close()
