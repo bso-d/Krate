@@ -341,17 +341,17 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[3])), 5) as tcp:
 
 
 class StudioControlPlaneHardeningChecks(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
+    @staticmethod
+    def _load_krate_ui():
         if str(ROOT) not in sys.path:
             sys.path.insert(0, str(ROOT))
         import ui.krate_ui as krate_ui_mod
-        cls.krate_ui = krate_ui_mod
+        return krate_ui_mod
 
     def test_u8a_sg_docker_wrapping_for_config_client_and_lag(self):
         from unittest.mock import patch
 
-        krate_ui = self.krate_ui
+        krate_ui = self._load_krate_ui()
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / 'kraft'
             ws.mkdir()
@@ -412,7 +412,7 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
         from unittest.mock import patch
         import http.cookies
 
-        krate_ui = self.krate_ui
+        krate_ui = self._load_krate_ui()
         saved = {k: getattr(krate_ui.KrateUIHandler, k, None) for k in (
             'session_store', 'workspace_mgr', 'job_supervisor', 'data_collector', 'bootstrap_token', 'static_dir'
         )}
@@ -523,7 +523,7 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
                 setattr(krate_ui.KrateUIHandler, k, v)
 
     def test_u8b_discovery_enforces_tls_verification_and_loads_workspace_truststore(self):
-        krate_ui = self.krate_ui
+        krate_ui = self._load_krate_ui()
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             ws = base / 'kraft'
@@ -581,7 +581,7 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
     def test_u8c_remote_ssh_rejects_option_injection_and_passes_double_dash(self):
         from unittest.mock import patch
 
-        krate_ui = self.krate_ui
+        krate_ui = self._load_krate_ui()
         for bad_host in ('', '   ', '-oProxyCommand=id', '--help', 'host with spaces', 'host;id', 'host\nname'):
             with self.assertRaises(ValueError):
                 krate_ui.validate_ssh_host(bad_host)
@@ -618,8 +618,9 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
 
         with patch.object(krate_ui.subprocess, 'Popen') as mock_popen:
             class FakeProc:
-                stdout = io.StringIO('')
-                stderr = io.StringIO('')
+                def __init__(self):
+                    self.stdout = io.StringIO('')
+                    self.stderr = io.StringIO('')
 
                 @staticmethod
                 def wait():
@@ -636,7 +637,7 @@ class StudioControlPlaneHardeningChecks(unittest.TestCase):
     def test_debt_c1_c2_c3_and_s1_5_s1_6_doctor_and_frontend_contracts(self):
         from unittest.mock import patch
 
-        krate_ui = self.krate_ui
+        krate_ui = self._load_krate_ui()
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / 'kraft'
             certs_dir = ws / 'certs'

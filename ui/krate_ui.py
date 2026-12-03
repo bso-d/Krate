@@ -3702,7 +3702,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
 
                 op_ctx = self.workspace_mgr.get_context()
                 req = urllib.request.Request(disc_url, headers={"User-Agent": "KrateStudio/1.0", "Accept": "application/json"})
-                ctx_ssl = self._build_discovery_ssl_context(op_ctx, body.get("ca_file"))
+                ctx_ssl = self._build_discovery_ssl_context(op_ctx)
 
                 with urllib.request.urlopen(req, context=ctx_ssl, timeout=8.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
@@ -4136,15 +4136,12 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
     @staticmethod
     def _build_discovery_ssl_context(
         op_ctx: Optional[OperationContext] = None,
-        explicit_ca_file: Optional[str] = None,
     ) -> ssl.SSLContext:
         ctx_ssl = ssl.create_default_context()
         ctx_ssl.check_hostname = True
         ctx_ssl.verify_mode = ssl.CERT_REQUIRED
 
         ca_files: List[str] = []
-        if explicit_ca_file and isinstance(explicit_ca_file, str) and os.path.isfile(explicit_ca_file):
-            ca_files.append(explicit_ca_file)
         env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
         if env_ca and os.path.isfile(env_ca) and env_ca not in ca_files:
             ca_files.append(env_ca)
