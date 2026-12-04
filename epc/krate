@@ -3631,11 +3631,36 @@ cmd_load_images() {
 }
 
 # ─── start ────────────────────────────────────────────────────────────────────
+ensure_runtime_identity_bootstrapped() {
+  [[ -f "$ENV_FILE" ]] && identity_profile_enabled || return 0
+  local need_bootstrap=false id_state=""
+  if [[ -f "$SCRIPT_DIR/auth/.config-applied.json" ]] \
+      && grep -q '"identity_bootstrap_pending"' "$SCRIPT_DIR/auth/.config-applied.json" 2>/dev/null; then
+    need_bootstrap=true
+  elif [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" ]]; then
+    if [[ ! -f "$SCRIPT_DIR/auth/keycloak/krate-realm.json" || ! -f "$SCRIPT_DIR/auth/keycloak/db-tls/ca.crt" ]]; then
+      need_bootstrap=true
+    else
+      id_state="$(identity_state)" || return $?
+      [[ "$id_state" == pristine ]] && need_bootstrap=true
+    fi
+  fi
+  $need_bootstrap || return 0
+  info "Bootstrapping required Keycloak identity stack before cluster startup..."
+  cmd_identity_up
+  if declare -F _ops_py >/dev/null 2>&1 && declare -F _ops_common_args >/dev/null 2>&1; then
+    local -a common_args=()
+    mapfile -t common_args < <(_ops_common_args)
+    _ops_py config-clear-pending "${common_args[@]}" --scope cluster >/dev/null 2>&1 || true
+  fi
+}
+
 cmd_start() {
   identity_lock_if_enabled
   prepare
   ensure_data_dirs
   local svc="${1:-}"
+  ensure_runtime_identity_bootstrapped
   if [[ -n "$svc" ]]; then
     info "Starting $svc..."
     compose_cmd up -d "$svc"

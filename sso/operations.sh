@@ -638,17 +638,21 @@ _execute_staged_config_work() {
           cl_any_running="$(docker ps -q --filter "label=com.docker.compose.project=$cl_proj" 2>/dev/null | head -1 || true)"
           [[ -n "$cl_any_running" ]] || should_run_identity_up=false
         fi
-        if [[ "$should_run_identity_up" == "true" ]] && ! "$SCRIPT_DIR/krate" identity up >&2; then
-          err_msg="Failed reconciling the identity stack"
-          if [[ "$emit_json" == "true" ]]; then
-            _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg"
-          else
-            _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg" >/dev/null
-            err "$err_msg"
+        if [[ "$should_run_identity_up" == "true" ]]; then
+          if ! "$SCRIPT_DIR/krate" identity up >&2; then
+            err_msg="Failed reconciling the identity stack"
+            if [[ "$emit_json" == "true" ]]; then
+              _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg"
+            else
+              _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg" >/dev/null
+              err "$err_msg"
+            fi
+            return 1
           fi
-          return 1
+          _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status succeeded >/dev/null || return 1
+        else
+          _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status pending >/dev/null || return 1
         fi
-        _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status succeeded >/dev/null || return 1
         ;;
       RECONCILE)
         local step_id="reconcile_${arg1}_${arg2}"
@@ -844,6 +848,10 @@ if declare -f cmd_monitor >/dev/null 2>&1 && ! declare -f _orig_cmd_monitor >/de
   eval "_orig_$(declare -f cmd_monitor)"
 fi
 
+if declare -f cmd_identity >/dev/null 2>&1 && ! declare -f _orig_cmd_identity >/dev/null 2>&1; then
+  eval "_orig_$(declare -f cmd_identity)"
+fi
+
 cmd_auth_transition() {
   local want_json=false target="" mode="" arg
   while [[ $# -gt 0 ]]; do
@@ -1036,6 +1044,19 @@ cmd_auth() {
   _orig_cmd_auth "$@"
   local rc=$?
   if [[ $rc -eq 0 && "$sub" == "apply" ]] \
+      && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
+    local -a common_args=()
+    mapfile -t common_args < <(_ops_common_args)
+    _ops_py config-clear-pending "${common_args[@]}" --scope cluster >/dev/null 2>&1 || true
+  fi
+  return $rc
+}
+
+cmd_identity() {
+  local sub="${1:-}"
+  _orig_cmd_identity "$@"
+  local rc=$?
+  if [[ $rc -eq 0 && "$sub" == "up" ]] \
       && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
     local -a common_args=()
     mapfile -t common_args < <(_ops_common_args)

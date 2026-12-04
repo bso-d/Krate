@@ -1260,6 +1260,11 @@ def build_config_plan(
 
     for pend in applied_state.get("pending_services") or []:
         if isinstance(pend, dict) and pend.get("project") and pend.get("service"):
+            if pend.get("reason") == "identity_bootstrap_pending" and (
+                merged_env.get("KEYCLOAK_ENABLED") == "true"
+                or merged_env.get("KAFKA_UI_AUTH_CONFIG") == "runtime.yml"
+            ):
+                identity_up_required = True
             merge_affected([{
                 "project": str(pend["project"]),
                 "service": str(pend["service"]),
@@ -1589,10 +1594,14 @@ def _cmd_config_exec_helper(args: argparse.Namespace) -> int:
             if step_name not in completed_list:
                 completed_list.append(step_name)
             rec_data["completed_steps"] = completed_list
+            if step_name == "identity_up":
+                rec_data["identity_bootstrap_pending"] = False
             if step_name.startswith("rotate_"):
                 for st in rec_data.get("steps") or []:
                     if st.get("step") == "verify_identity_admin":
                         st["status"] = "succeeded"
+        elif step_name == "identity_up" and status_val in ("pending", "skipped"):
+            rec_data["identity_bootstrap_pending"] = True
         for st in rec_data.get("steps") or []:
             if st.get("step") == step_name:
                 st["status"] = status_val
@@ -1622,11 +1631,22 @@ def _cmd_config_exec_helper(args: argparse.Namespace) -> int:
         env_path, env_tpl, mon_env_path, mon_tpl = _resolve_target_paths(ws)
         cur_env = parse_env_file(env_path if os.path.isfile(env_path) else env_tpl)
         cur_mon = parse_env_file(mon_env_path if os.path.isfile(mon_env_path) else mon_tpl)
+        completed_set = set(rec_data.get("completed_steps") or [])
+        identity_pending = bool(rec_data.get("identity_bootstrap_pending")) or (
+            bool(rec_data.get("identity_up_required")) and "identity_up" not in completed_set
+        )
+        pending_services: List[Dict[str, str]] = []
+        if identity_pending:
+            pending_services.append({
+                "project": ws["projects"]["cluster"],
+                "service": "keycloak",
+                "reason": "identity_bootstrap_pending",
+            })
         applied_state = {
             "schema_version": SCHEMA_VERSION,
             "applied_env": cur_env,
             "applied_monitoring_env": cur_mon,
-            "pending_services": [],
+            "pending_services": pending_services,
         }
         _save_applied_state(effective_dir, applied_state)
 
@@ -1638,7 +1658,10 @@ def _cmd_config_exec_helper(args: argparse.Namespace) -> int:
                 pass
 
         for st in rec_data.get("steps") or []:
-            st["status"] = "succeeded"
+            if st.get("step") == "identity_up" and identity_pending:
+                st["status"] = "pending"
+            else:
+                st["status"] = "succeeded"
 
         try:
             os.unlink(rec_file)
@@ -1655,6 +1678,8 @@ def _cmd_config_exec_helper(args: argparse.Namespace) -> int:
             "new_revision": new_rev,
             "changes": rec_data.get("changes", []),
             "affected_services": rec_data.get("affected_services", []),
+            "pending_services": pending_services,
+            "identity_bootstrap_pending": identity_pending,
             "steps": rec_data.get("steps", []),
         }
         sys.stdout.write(json.dumps(final_out, indent=2) + "\n")
