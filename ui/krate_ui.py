@@ -1168,10 +1168,21 @@ class JobSupervisor:
                 # State machine for ephemeral one-time password extraction & log scrubbing
                 password_prompt_pending = False
                 pending_user = None
+                capture_structured_stdout = (
+                    job.action not in ("logs", "service_logs", "monitor_logs")
+                    and (
+                        (any(str(arg) == "--json" for arg in cmd) and not any(str(arg) in ("-f", "--follow") for arg in cmd))
+                        if isinstance(cmd, (list, tuple))
+                        else ("--json" in str(cmd) and " -f" not in str(cmd) and "--follow" not in str(cmd))
+                    )
+                )
                 stdout_raw_lines: List[str] = []
+                stdout_captured_bytes = 0
+                stdout_capture_overflow = False
+                max_structured_stdout_bytes = 256 * 1024
 
                 def stream_reader(pipe, stream_name):
-                    nonlocal password_prompt_pending, pending_user
+                    nonlocal password_prompt_pending, pending_user, stdout_captured_bytes, stdout_capture_overflow
                     for raw_line in iter(pipe.readline, ""):
                         line = raw_line.rstrip("\r\n")
 
@@ -1213,8 +1224,14 @@ class JobSupervisor:
                             )
                             continue
 
-                        if stream_name == "stdout":
-                            stdout_raw_lines.append(line)
+                        if stream_name == "stdout" and capture_structured_stdout and not stdout_capture_overflow:
+                            line_bytes = len(line.encode("utf-8", errors="replace")) + 1
+                            if stdout_captured_bytes + line_bytes <= max_structured_stdout_bytes:
+                                stdout_raw_lines.append(line)
+                                stdout_captured_bytes += line_bytes
+                            else:
+                                stdout_raw_lines.clear()
+                                stdout_capture_overflow = True
                         job.add_log(stream_name, line)
                     pipe.close()
 
@@ -1227,7 +1244,7 @@ class JobSupervisor:
                 t_err.join()
                 rc = proc.wait()
 
-                if stdout_raw_lines:
+                if capture_structured_stdout and not stdout_capture_overflow and stdout_raw_lines:
                     joined_stdout = "\n".join(stdout_raw_lines).strip()
                     if joined_stdout.startswith("{") and joined_stdout.endswith("}"):
                         try:

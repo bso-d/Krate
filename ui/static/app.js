@@ -1275,7 +1275,6 @@
     const sseUrl = `/api/v1/jobs/${jobId}/stream?last_event_id=${state.lastEventId}`;
     const source = new EventSource(sseUrl);
     state.sseSource = source;
-    const stdoutLines = [];
 
     source.onopen = () => {
       dom.terminalConnStatus.textContent = "Connected (SSE)";
@@ -1290,9 +1289,6 @@
         }
         const streamName = payload.stream || "stdout";
         const lineText = payload.text || "";
-        if (streamName === "stdout" && typeof lineText === "string" && !lineText.startsWith("==> ")) {
-          stdoutLines.push(lineText);
-        }
         appendTerminalLine(lineText, streamName);
       } catch (e) {
         appendTerminalLine(event.data);
@@ -1310,18 +1306,6 @@
           ssoStageOutcomes = payload.stages;
         } else if (payload.result && typeof payload.result === "object" && payload.result.stages) {
           ssoStageOutcomes = payload.result.stages;
-        } else if (stdoutLines.length > 0) {
-          const candidateJson = stdoutLines.join("\n").trim();
-          if (candidateJson.startsWith("{") && candidateJson.endsWith("}")) {
-            try {
-              const parsedOut = JSON.parse(candidateJson);
-              if (parsedOut && typeof parsedOut.stages === "object") {
-                ssoStageOutcomes = parsedOut.stages;
-              }
-            } catch (_jsonErr) {
-              // Ignore non-JSON stdout logs
-            }
-          }
         }
         appendTerminalLine(`\n[System] Job finished with status: ${payload.status} (exit code: ${payload.exit_code})`, isSuccess ? "stdout" : "stderr");
 

@@ -1908,6 +1908,41 @@ def _cmd_config_clear_pending(args: argparse.Namespace) -> int:
             p for p in (applied_state.get("pending_services") or [])
             if p.get("project") != ws["projects"]["monitoring"]
         ]
+    elif scope == "identity":
+        cluster_proj = ws["projects"]["cluster"]
+        mon_proj = ws["projects"]["monitoring"]
+        identity_services = {"keycloak", "keycloak-db", "idp-watch"}
+        applied_env = dict(applied_state.get("applied_env") or {})
+        for k in list(set(cur_env.keys()) | set(applied_env.keys())):
+            svcs = affected_services_for_key(
+                key=k,
+                target=".env",
+                cluster_project=cluster_proj,
+                monitor_project=mon_proj,
+                effective_env=cur_env,
+                effective_mon_env=cur_mon,
+                identity_state="existing",
+                edition=ws.get("edition"),
+            )
+            if svcs and all(
+                s.get("project") == cluster_proj and s.get("service") in identity_services
+                for s in svcs
+            ):
+                if k in cur_env:
+                    applied_env[k] = cur_env[k]
+                else:
+                    applied_env.pop(k, None)
+        applied_state["applied_env"] = applied_env
+        applied_state["pending_services"] = [
+            p for p in (applied_state.get("pending_services") or [])
+            if not (
+                p.get("project") == cluster_proj
+                and (
+                    p.get("service") in identity_services
+                    or p.get("reason") == "identity_bootstrap_pending"
+                )
+            )
+        ]
     _save_applied_state(effective_dir, applied_state)
     return 0
 
@@ -3314,7 +3349,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_clear = sub.add_parser("config-clear-pending", help="Mark pending services as reconciled")
     _add_common_ws_args(p_clear)
-    p_clear.add_argument("--scope", default="all", choices=("all", "cluster", "monitoring"))
+    p_clear.add_argument("--scope", default="all", choices=("all", "cluster", "monitoring", "identity"))
 
     p_svc = sub.add_parser("service-validate", help="Validate (project, service) against Compose inventory")
     _add_common_ws_args(p_svc)

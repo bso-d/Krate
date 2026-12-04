@@ -3436,7 +3436,7 @@ ensure_runtime_identity_bootstrapped() {
   if declare -F _ops_py >/dev/null 2>&1 && declare -F _ops_common_args >/dev/null 2>&1; then
     local -a common_args=()
     mapfile -t common_args < <(_ops_common_args)
-    _ops_py config-clear-pending "${common_args[@]}" --scope cluster >/dev/null 2>&1 || true
+    _ops_py config-clear-pending "${common_args[@]}" --scope identity >/dev/null 2>&1 || true
   fi
 }
 

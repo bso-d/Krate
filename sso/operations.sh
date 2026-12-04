@@ -1060,7 +1060,7 @@ cmd_identity() {
       && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
     local -a common_args=()
     mapfile -t common_args < <(_ops_common_args)
-    _ops_py config-clear-pending "${common_args[@]}" --scope cluster >/dev/null 2>&1 || true
+    _ops_py config-clear-pending "${common_args[@]}" --scope identity >/dev/null 2>&1 || true
   fi
   return $rc
 }
