@@ -330,6 +330,42 @@
     modalEl.classList.remove("open");
   }
 
+  function resetSetupWizardInputs() {
+    state.wizardInstalledIdpPlan = null;
+    state.wizardDiscoveredIdp = null;
+    const fqdnInput = document.getElementById("wizard-input-fqdn");
+    const httpsPortInput = document.getElementById("wizard-input-https-port");
+    const httpPortInput = document.getElementById("wizard-input-http-port");
+    const uiPassInput = document.getElementById("wizard-input-ui-pass");
+    const issuerInput = document.getElementById("wizard-input-idp-issuer");
+    const clientIdInput = document.getElementById("wizard-input-idp-client-id");
+    const clientSecretInput = document.getElementById("wizard-input-idp-client-secret");
+    const adminGroupInput = document.getElementById("wizard-input-idp-admin-group");
+    const viewerGroupInput = document.getElementById("wizard-input-idp-viewer-group");
+    const trustSelect = document.getElementById("wizard-select-idp-truststore");
+    const mfaClaimNameInput = document.getElementById("wizard-input-idp-mfa-claim-name");
+    const mfaClaimValInput = document.getElementById("wizard-input-idp-mfa-claim-value");
+    if (fqdnInput) fqdnInput.value = "";
+    if (httpsPortInput) httpsPortInput.value = "443";
+    if (httpPortInput) httpPortInput.value = "80";
+    if (uiPassInput) uiPassInput.value = "";
+    if (issuerInput) issuerInput.value = "";
+    if (clientIdInput) clientIdInput.value = "";
+    if (clientSecretInput) clientSecretInput.value = "";
+    if (adminGroupInput) adminGroupInput.value = "KRATE_ADMINS";
+    if (viewerGroupInput) viewerGroupInput.value = "KRATE_VIEWERS";
+    if (trustSelect) trustSelect.value = "local";
+    if (mfaClaimNameInput) mfaClaimNameInput.value = "";
+    if (mfaClaimValInput) mfaClaimValInput.value = "";
+    document.querySelectorAll('input[name="wizard-idp-mfa"]').forEach((r) => {
+      r.checked = false;
+    });
+    const statusBox = document.getElementById("wizard-discovery-status");
+    const detailsBox = document.getElementById("wizard-discovery-details");
+    if (statusBox) statusBox.style.display = "none";
+    if (detailsBox) detailsBox.innerHTML = "";
+  }
+
   function setupModals() {
     // Backdrop clicks close modal (if not clicked inside dialog)
     document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
@@ -578,42 +614,6 @@
         `;
       }
       planDiv.innerHTML = html;
-    }
-
-    function resetSetupWizardInputs() {
-      state.wizardInstalledIdpPlan = null;
-      state.wizardDiscoveredIdp = null;
-      const fqdnInput = document.getElementById("wizard-input-fqdn");
-      const httpsPortInput = document.getElementById("wizard-input-https-port");
-      const httpPortInput = document.getElementById("wizard-input-http-port");
-      const uiPassInput = document.getElementById("wizard-input-ui-pass");
-      const issuerInput = document.getElementById("wizard-input-idp-issuer");
-      const clientIdInput = document.getElementById("wizard-input-idp-client-id");
-      const clientSecretInput = document.getElementById("wizard-input-idp-client-secret");
-      const adminGroupInput = document.getElementById("wizard-input-idp-admin-group");
-      const viewerGroupInput = document.getElementById("wizard-input-idp-viewer-group");
-      const trustSelect = document.getElementById("wizard-select-idp-truststore");
-      const mfaClaimNameInput = document.getElementById("wizard-input-idp-mfa-claim-name");
-      const mfaClaimValInput = document.getElementById("wizard-input-idp-mfa-claim-value");
-      if (fqdnInput) fqdnInput.value = "";
-      if (httpsPortInput) httpsPortInput.value = "443";
-      if (httpPortInput) httpPortInput.value = "80";
-      if (uiPassInput) uiPassInput.value = "";
-      if (issuerInput) issuerInput.value = "";
-      if (clientIdInput) clientIdInput.value = "";
-      if (clientSecretInput) clientSecretInput.value = "";
-      if (adminGroupInput) adminGroupInput.value = "KRATE_ADMINS";
-      if (viewerGroupInput) viewerGroupInput.value = "KRATE_VIEWERS";
-      if (trustSelect) trustSelect.value = "local";
-      if (mfaClaimNameInput) mfaClaimNameInput.value = "";
-      if (mfaClaimValInput) mfaClaimValInput.value = "";
-      document.querySelectorAll('input[name="wizard-idp-mfa"]').forEach((r) => {
-        r.checked = false;
-      });
-      const statusBox = document.getElementById("wizard-discovery-status");
-      const detailsBox = document.getElementById("wizard-discovery-details");
-      if (statusBox) statusBox.style.display = "none";
-      if (detailsBox) detailsBox.innerHTML = "";
     }
 
     dom.btnOpenSetupWizard?.addEventListener("click", async () => {
@@ -3044,11 +3044,11 @@
       const newWs = e.target.value;
       state.workspaceSwitchPending = true;
       updateWorkspaceSelectorLock();
-      clearCredentials();
-      resetSetupWizardInputs();
       const credentialsModalButton = document.getElementById("btn-open-credentials-modal");
-      if (credentialsModalButton) credentialsModalButton.disabled = true;
       try {
+        clearCredentials();
+        resetSetupWizardInputs();
+        if (credentialsModalButton) credentialsModalButton.disabled = true;
         await apiFetch("/api/v1/workspaces/switch", {
           method: "POST",
           body: { workspace: newWs },
