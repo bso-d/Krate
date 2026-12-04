@@ -3,6 +3,37 @@
 # Sourced by kraft/krate and epc/krate.
 
 OPERATION_LOCK=""
+KCADM_OWNER_PID=""
+IDENTITY_TMPDIR_OWNER_PID=""
+
+if declare -f kcadm_login >/dev/null 2>&1 && ! declare -f _orig_kcadm_login >/dev/null 2>&1; then
+  eval "_orig_$(declare -f kcadm_login)"
+  kcadm_login() {
+    local self_pid="${BASHPID:-$$}"
+    if [[ -n "${KCADM_OWNER_PID:-}" && "$KCADM_OWNER_PID" != "$self_pid" ]]; then
+      KCADM_CONFIG=""
+    fi
+    KCADM_OWNER_PID="$self_pid"
+    local rc=0
+    _orig_kcadm_login "$@" || rc=$?
+    if [[ -n "${KCADM_CONFIG:-}" ]]; then
+      KCADM_OWNER_PID="$self_pid"
+    else
+      KCADM_OWNER_PID=""
+    fi
+    return "$rc"
+  }
+fi
+
+if declare -f kcadm_logout >/dev/null 2>&1 && ! declare -f _orig_kcadm_logout >/dev/null 2>&1; then
+  eval "_orig_$(declare -f kcadm_logout)"
+  kcadm_logout() {
+    _orig_kcadm_logout
+    local rc=$?
+    KCADM_OWNER_PID=""
+    return "$rc"
+  }
+fi
 
 # Verify whether the current shell (or an ancestor in the same process tree)
 # legitimately owns $SCRIPT_DIR/auth/.operation.lock.
@@ -69,8 +100,17 @@ operation_lock() {
 
 operation_cleanup() {
   local self_pid="${BASHPID:-$$}"
-  # Only the top-level shell that acquired the lock removes .identity.lock, .operation.lock,
-  # IDENTITY_TMPDIR, and the kcadm session file.
+  # Each shell cleans up its own kcadm session file and IDENTITY_TMPDIR even when
+  # an ancestor process owns .identity.lock or .operation.lock.
+  if [[ -n "${KCADM_CONFIG:-}" && "${KCADM_OWNER_PID:-$self_pid}" == "$self_pid" ]]; then
+    kcadm_logout 2>/dev/null || true
+  fi
+  if [[ -n "${IDENTITY_TMPDIR:-}" && "${IDENTITY_TMPDIR_OWNER_PID:-$self_pid}" == "$self_pid" ]]; then
+    rm -rf "$IDENTITY_TMPDIR"
+    IDENTITY_TMPDIR=""
+    IDENTITY_TMPDIR_OWNER_PID=""
+  fi
+  # Only the top-level shell that acquired the lock removes .identity.lock and .operation.lock.
   if [[ -n "${OPERATION_LOCK:-}" ]]; then
     local op_pid
     op_pid="$(cat "$OPERATION_LOCK/pid" 2>/dev/null || true)"
@@ -83,11 +123,6 @@ operation_cleanup() {
     if [[ "$id_pid" != "$self_pid" ]]; then
       return 0
     fi
-  fi
-  kcadm_logout 2>/dev/null || true
-  if [[ -n "${IDENTITY_TMPDIR:-}" ]]; then
-    rm -rf "$IDENTITY_TMPDIR"
-    IDENTITY_TMPDIR=""
   fi
   if [[ -n "${IDENTITY_LOCK:-}" ]]; then
     local id_pid
@@ -122,10 +157,12 @@ identity_lock() {
     holder_pid="$(cat "$dir/pid" 2>/dev/null || true)"
     if [[ "$holder_pid" == "$$" ]] && identity_lock_live "$holder_pid" 0; then
       IDENTITY_LOCK="$dir"
+      trap identity_cleanup EXIT
       return 0
     fi
     if operation_lock_is_owner && [[ "$holder_pid" == "${KRATE_OP_LOCK_PID:-}" ]]; then
       IDENTITY_LOCK="$dir"
+      trap operation_cleanup EXIT
       return 0
     fi
   fi
@@ -157,10 +194,17 @@ identity_lock() {
 }
 
 identity_tmpdir() {
+  local self_pid="${BASHPID:-$$}" lock_pid=""
   mkdir -p "$SCRIPT_DIR/auth"
-  rm -rf "$SCRIPT_DIR"/auth/.identity-work.??????
+  if [[ -f "$SCRIPT_DIR/auth/.identity.lock/pid" ]]; then
+    lock_pid="$(cat "$SCRIPT_DIR/auth/.identity.lock/pid" 2>/dev/null || true)"
+  fi
+  if [[ -z "$lock_pid" || "$lock_pid" == "$self_pid" ]]; then
+    rm -rf "$SCRIPT_DIR"/auth/.identity-work.??????
+  fi
   IDENTITY_TMPDIR="$(mktemp -d "$SCRIPT_DIR/auth/.identity-work.XXXXXX")" || die "Cannot create a working directory under $SCRIPT_DIR/auth"
   chmod 700 "$IDENTITY_TMPDIR"
+  IDENTITY_TMPDIR_OWNER_PID="$self_pid"
   if [[ -n "${OPERATION_LOCK:-}" ]] || operation_lock_is_owner; then
     trap operation_cleanup EXIT
   else

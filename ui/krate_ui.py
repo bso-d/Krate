@@ -646,6 +646,19 @@ class WorkspaceManager:
                     return True, lock_name
         return False, None
 
+    def matches_active_context(self, context: Optional[OperationContext]) -> bool:
+        if context is None:
+            return True
+        with self._lock:
+            active = self._active_context
+            active_ws = self.active_workspace
+        return (
+            context.installation_id == active.installation_id
+            and context.source_dir == active.source_dir
+            and context.effective_dir == active.effective_dir
+            and context.working_dir == active_ws
+        )
+
     def rebind_after_install(self, context: Optional[OperationContext] = None) -> OperationContext:
         with self._lock:
             source_target = context.source_dir if (context and context.source_dir) else self._selected_source_dir
@@ -986,16 +999,30 @@ class JobSupervisor:
         return None
 
     def register_custom_job(self, job: Job, is_mutation: bool = False) -> None:
-        if is_mutation:
-            acquired = self._mutation_lock.acquire(blocking=False)
-            if not acquired:
+        if self.workspace_mgr is not None:
+            self.workspace_mgr.acquire_lock()
+        try:
+            if is_mutation:
+                if self.workspace_mgr is not None:
+                    if job.context is not None and not self.workspace_mgr.matches_active_context(job.context):
+                        raise RuntimeError(
+                            "Active workspace changed while preparing operation. Reload the active workspace and retry."
+                        )
+                    has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
+                    if has_mut:
+                        raise RuntimeError(f"Another mutation operation is active ({lock_holder}). Wait for it to finish.")
+                acquired = self._mutation_lock.acquire(blocking=False)
+                if not acquired:
+                    with self._jobs_lock:
+                        active_id = self._active_mutation_job_id
+                    raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
                 with self._jobs_lock:
-                    active_id = self._active_mutation_job_id
-                raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
+                    self._active_mutation_job_id = job.id
             with self._jobs_lock:
-                self._active_mutation_job_id = job.id
-        with self._jobs_lock:
-            self._jobs[job.id] = job
+                self._jobs[job.id] = job
+        finally:
+            if self.workspace_mgr is not None:
+                self.workspace_mgr.release_lock()
 
     def release_mutation_job(self, job_id: str) -> None:
         with self._jobs_lock:
@@ -1055,6 +1082,10 @@ class JobSupervisor:
         try:
             if is_mutation:
                 if self.workspace_mgr is not None:
+                    if context is not None and not self.workspace_mgr.matches_active_context(context):
+                        raise RuntimeError(
+                            "Active workspace changed while preparing operation. Reload the active workspace and retry."
+                        )
                     has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
                     if has_mut:
                         raise RuntimeError(f"Another mutation operation is active ({lock_holder}). Wait for it to finish.")
@@ -4454,8 +4485,6 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
             site["_explicit_viewer_group"] = True
         if explicit_groups_claim:
             site["_explicit_groups_claim"] = True
-        if explicit_truststore:
-            site["_explicit_truststore"] = True
         if explicit_scopes:
             site["_explicit_scopes"] = True
         if truststore_val is not None:

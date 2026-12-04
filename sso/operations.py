@@ -882,7 +882,7 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         explicit_admin = bool(site.pop("_explicit_admin_group", False))
         explicit_viewer = bool(site.pop("_explicit_viewer_group", False))
         explicit_groups_claim = bool(site.pop("_explicit_groups_claim", False))
-        explicit_truststore = bool(site.pop("_explicit_truststore", False))
+        site.pop("_explicit_truststore", None)
         explicit_scopes = bool(site.pop("_explicit_scopes", False))
 
         if "idp_admin_group" in site:
@@ -922,7 +922,6 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         if not site.get("idp_truststore"):
             if site.get("truststore"):
                 site["idp_truststore"] = site.pop("truststore")
-                explicit_truststore = True
             elif installed_idp.get("idp_truststore") in ("local", "system"):
                 site["idp_truststore"] = installed_idp["idp_truststore"]
         else:
@@ -954,14 +953,9 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         } - {preflight.authority(origin)}
         trust_mode = idp_plan.get("truststore", "local")
         eff_path = Path(ws["effective_dir"])
-        enforce_local_ca = (
-            (eff_path / identity.TRUSTSTORES_DIR).exists()
-            or bool(installed_idp)
-            or explicit_truststore
-        )
         preflight.validate_truststores(
             eff_path,
-            required=bool(elsewhere) and trust_mode == "local" and enforce_local_ca,
+            required=bool(elsewhere) and trust_mode == "local",
         )
         return {"mode": mode, "write": rendered, "remove": []}
 
@@ -2281,7 +2275,7 @@ def compute_auth_transition_stages(outcome: Dict[str, Any]) -> Dict[str, str]:
     # Stage 5: Verification & Probe (sso/probe.py runs only during Kafbat realm apply)
     if mode != "realm" or not inc_kafbat:
         stage_5 = "skipped"
-    elif k_status == "succeeded" and not failed_step:
+    elif k_status == "succeeded":
         stage_5 = "succeeded"
     else:
         stage_5 = "pending"
