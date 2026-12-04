@@ -64,7 +64,7 @@ exactly-once delivery; replay/retry can produce duplicates.
 
 No plugin download, cloud endpoint, telemetry service, update check or network
 dependency is configured. All scripts and the decoder are packaged locally.
-The only collector output is the monitoring network's Loki service.
+The only collector outputs are the monitoring network's Loki and VictoriaLogs services.
 
 ## Distribution notices
 

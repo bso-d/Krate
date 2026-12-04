@@ -650,8 +650,9 @@ compose_cmd() {
       epc_require_restart_storage "$KAFKA_DATA_DIR" "$KAFKA_DATA_FS_UUID" "${2:-}" || return 1
     fi
   fi
-  sync_image_pins "$ENV_FILE" "$ENV_TEMPLATE"
-  resolve_local_ui_image "$@"
+  sync_image_pins "$ENV_FILE" "$ENV_TEMPLATE" || return $?
+  resolve_local_ui_image "$@" || return $?
+  KRATE_COMPOSE_PREFLIGHT_OK=false
   if [[ -f "$ENV_FILE" ]] && identity_profile_enabled; then
     require_sso_compose
     local with_sso=true
@@ -659,11 +660,14 @@ compose_cmd() {
       # Until `krate identity up` has made the site files (Compose bind-mounts
       # them; were they missing, Docker would create root-owned directories in
       # their place) and the database, the brokers start without identity.
-      local f
+      local f id_state
       for f in auth/keycloak/krate-realm.json auth/keycloak/db-tls/ca.crt; do
         [[ -f "$SCRIPT_DIR/$f" ]] || with_sso=false
       done
-      if $with_sso && [[ "$(identity_state)" == pristine ]]; then with_sso=false; fi
+      if $with_sso; then
+        id_state="$(identity_state)" || return $?
+        [[ "$id_state" == pristine ]] && with_sso=false
+      fi
       if ! $with_sso; then
         if [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" ]]; then
           die "Kafbat UI is in runtime.yml mode and needs Keycloak. Run: krate identity up"
@@ -671,18 +675,20 @@ compose_cmd() {
         warn "Identity services skipped (run: krate identity up)"
       fi
       if [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" ]]; then
-        "${COMPOSE_BIN[@]}" -p "$(cluster_project)" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --profile sso config --format json | python3 "$(sso_dir)/preflight.py" --directory "$SCRIPT_DIR" --mode runtime.yml
+        "${COMPOSE_BIN[@]}" -p "$(cluster_project)" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --profile sso config --format json | python3 "$(sso_dir)/preflight.py" --directory "$SCRIPT_DIR" --mode runtime.yml || return $?
         shift
         set -- up --pull never --no-build "$@"
       fi
     fi
     if $with_sso; then
-      set -- --profile sso "$@"
-      if [[ "$(env_value IDP_WATCH_ENABLED)" == true && -f "$SCRIPT_DIR/$IDENTITY_IDP_PLAN" ]]; then
+      if [[ "$(env_value IDP_WATCH_ENABLED)" == true && -f "$SCRIPT_DIR/$IDENTITY_IDP_PLAN" ]] \
+          || [[ "${1:-}" == stop || "${1:-}" == down || "${1:-}" == ps || "${1:-}" == logs ]]; then
         set -- --profile idp-watch "$@"
       fi
+      set -- --profile sso "$@"
     fi
   fi
+  KRATE_COMPOSE_PREFLIGHT_OK=true
   KRATE_SSO_DIR="$(sso_dir)" "${COMPOSE_BIN[@]}" -p "$(cluster_project)" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
 }
 
@@ -715,37 +721,7 @@ ensure_ping_secret() {
 # has one beside the CLI (EPC; Spring placeholders resolved from .env), else
 # from the Compose file's KAFKA_CLUSTERS_<n>_NAME entries. One name per line.
 ui_clusters() {
-  python3 - "$SCRIPT_DIR/kafbat.yml" "$COMPOSE_FILE" "$ENV_FILE" <<'PY'
-import os, re, sys
-kafbat, compose, env_file = sys.argv[1:4]
-env = {}
-for line in open(env_file):
-    key, sep, value = line.strip().partition('=')
-    if sep and not key.startswith('#'):
-        env[key.strip()] = value.strip().strip('"\'')
-if os.path.isfile(kafbat):
-    # Only the items of kafka.clusters count: track indentation so a `- name:` inside a
-    # cluster's own lists (schema registry, connect, ksqldb) is not taken for a cluster.
-    names, in_clusters, item_indent = [], False, None
-    for line in open(kafbat):
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if re.match(r'^\s*clusters:\s*$', line):
-            in_clusters, clusters_indent, item_indent = True, indent, None
-            continue
-        if in_clusters:
-            if indent <= clusters_indent:
-                in_clusters = False
-                continue
-            m = re.match(r'^\s*-\s*name:\s*"?([^"\n]+?)"?\s*$', line)
-            if m and (item_indent is None or indent == item_indent):
-                item_indent = indent
-                names.append(re.sub(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}', lambda x: env.get(x.group(1)) or x.group(2) or '', m.group(1)))
-else:
-    names = re.findall(r'^\s*KAFKA_CLUSTERS_\d+_NAME:\s*"?([^"\n]+?)"?\s*$', open(compose).read(), re.M)
-print('\n'.join(names))
-PY
+  python3 "$(sso_dir)/identity.py" ui-clusters --edition-dir "$SCRIPT_DIR" --env-file "$ENV_FILE"
 }
 
 # Derived .env values and the certificate check shared by both configure paths.
@@ -909,7 +885,8 @@ identity_compose() {
   sync_image_pins "$ENV_FILE" "$ENV_TEMPLATE"
   resolve_local_ui_image
   local -a prof=(--profile sso)
-  if [[ "$(env_value IDP_WATCH_ENABLED)" == true && -f "$SCRIPT_DIR/$IDENTITY_IDP_PLAN" ]]; then
+  if [[ "$(env_value IDP_WATCH_ENABLED)" == true && -f "$SCRIPT_DIR/$IDENTITY_IDP_PLAN" ]] \
+      || [[ "${1:-}" == stop || "${1:-}" == down || "${1:-}" == ps || "${1:-}" == logs ]]; then
     prof+=(--profile idp-watch)
   fi
   KRATE_SSO_DIR="$(sso_dir)" "${COMPOSE_BIN[@]}" -p "$(cluster_project)" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "${prof[@]}" "$@"
@@ -917,7 +894,11 @@ identity_compose() {
 
 # Container ID of an identity service (running or not); empty when none.
 identity_container() {
-  identity_compose ps -a -q "$1" 2>/dev/null | head -1 || true
+  if [[ "${1:-}" == idp-watch ]]; then
+    identity_compose --profile idp-watch ps -a -q "$1" 2>/dev/null | head -1 || true
+  else
+    identity_compose ps -a -q "$1" 2>/dev/null | head -1 || true
+  fi
 }
 
 # Docker state of a container ID: running, exited, ... or absent.
@@ -1444,8 +1425,8 @@ print(json.dumps({"redirectUris": sorted(client.get("redirectUris", [])), "webOr
 }
 
 # Realm policy the plan states and Keycloak's import never revisits (an import
-# only creates a realm; a backup restores the old realm): otpPolicyLookAheadWindow
-# and the required actions' enabled/defaultAction. A realm created before the plan
+# only creates a realm; a backup restores the old realm): token/session lifetimes,
+# otpPolicyLookAheadWindow and the required actions' enabled/defaultAction. A realm created before the plan
 # stated them keeps the class default window 0, which refuses a TOTP code typed
 # across the 30-second boundary, and CONFIGURE_TOTP as a default action, which
 # a user PingFederate brokers in would be asked for too. A required action is
@@ -1453,19 +1434,44 @@ print(json.dumps({"redirectUris": sorted(client.get("redirectUris", [])), "webOr
 # replaces the representation and wipes alias and name). $1 names the command
 # for the journal.
 identity_reconcile_realm_policy() {
-  local plan="$SCRIPT_DIR/auth/keycloak/krate-realm.json" wanted current line alias actions
-  wanted="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["otpPolicyLookAheadWindow"])' "$plan")" \
-    || die "Cannot read otpPolicyLookAheadWindow from $plan"
-  [[ "$wanted" =~ ^[0-9]+$ ]] || die "$plan: otpPolicyLookAheadWindow must be a whole number"
+  local plan="$SCRIPT_DIR/auth/keycloak/krate-realm.json" current line alias actions policy_updates readback readback_diff
+  local policy_diff_script='
+import json, sys
+fields = ("accessTokenLifespan", "ssoSessionIdleTimeout", "ssoSessionMaxLifespan", "otpPolicyLookAheadWindow")
+plan = json.load(open(sys.argv[1]))
+live = json.load(sys.stdin)
+if not isinstance(live, dict):
+    raise ValueError("Keycloak realm response must be a JSON object")
+for key in fields:
+    wanted = plan[key]
+    minimum = 0 if key == "otpPolicyLookAheadWindow" else 1
+    if type(wanted) is not int or wanted < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum} in the realm plan")
+    if live.get(key) != wanted:
+        print(f"{key}={wanted}")
+'
+  local -a policy_args=()
   kcadm_login master user "$(env_value KEYCLOAK_ADMIN_USER)" "$(env_value KEYCLOAK_ADMIN_PASSWORD)" || die "admin login failed"
-  current="$(kcadm -- get "realms/$IDENTITY_REALM" --fields otpPolicyLookAheadWindow --format csv --noquotes)" \
+  current="$(kcadm -- get "realms/$IDENTITY_REALM" --fields accessTokenLifespan,ssoSessionIdleTimeout,ssoSessionMaxLifespan,otpPolicyLookAheadWindow)" \
     || die "Keycloak query failed"
-  if [[ "$current" != "$wanted" ]]; then
-    kcadm -- update "realms/$IDENTITY_REALM" -s "otpPolicyLookAheadWindow=$wanted" \
+  policy_updates="$(printf '%s\n' "$current" | python3 -c "$policy_diff_script" "$plan")" \
+    || die "Cannot compare Keycloak realm policy with $plan"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    policy_args+=(-s "$line")
+  done <<< "$policy_updates"
+  if (( ${#policy_args[@]} )); then
+    kcadm -- update "realms/$IDENTITY_REALM" "${policy_args[@]}" \
       || die "Keycloak refused the realm policy update"
+    readback="$(kcadm -- get "realms/$IDENTITY_REALM" --fields accessTokenLifespan,ssoSessionIdleTimeout,ssoSessionMaxLifespan,otpPolicyLookAheadWindow)" \
+      || die "Keycloak realm policy readback failed"
+    readback_diff="$(printf '%s\n' "$readback" | python3 -c "$policy_diff_script" "$plan")" \
+      || die "Cannot compare Keycloak realm policy readback with $plan"
+    [[ -z "$readback_diff" ]] \
+      || die "Keycloak realm policy readback differs from $plan"
     identity_journal "${1:-up}" reconciled "realm policy"
     IDENTITY_CHANGED=true
-    ok "Realm $IDENTITY_REALM: OTP look-ahead window set to $wanted step(s) from the realm plan"
+    ok "Realm $IDENTITY_REALM: token, session and OTP look-ahead window policy updated from the realm plan"
   fi
   # Each planned required action: `alias enabled defaultAction` as the plan states it.
   actions="$(python3 -c '
@@ -2565,6 +2571,9 @@ cmd_identity_rotate() {
       # `up` recreates the container now rather than at the next start or apply.
       info "Reconciling Keycloak's environment with the new secret..."
       identity_up_service keycloak
+      if [[ "$(env_value IDP_WATCH_ENABLED)" == true && -f "$SCRIPT_DIR/$IDENTITY_IDP_PLAN" ]]; then
+        identity_compose --profile idp-watch up -d --pull never --no-build --no-deps --wait --wait-timeout "${IDENTITY_TIMEOUT:-180}" idp-watch
+      fi
       ;;
   esac
   identity_journal rotate ok "$key"
@@ -3456,9 +3465,15 @@ Run this, then re-run the install:
     # Label only the validated broker tree, not its backing device or mount.
     if $selinux; then
       (
-        cd -- "$d" || exit 1
-        bash "$SCRIPT_DIR/storage-guard.sh" anchor . "$uuid" >/dev/null || exit 1
-        "${sudo_cmd[@]}" find . -xdev -exec chcon -h -t container_file_t -l s0 -- {} +
+        if cd -- "$d" 2>/dev/null; then
+          bash "$SCRIPT_DIR/storage-guard.sh" anchor . "$uuid" >/dev/null || exit 1
+          "${sudo_cmd[@]}" find . -xdev -exec chcon -h -t container_file_t -l s0 -- {} +
+        else
+          bash "$SCRIPT_DIR/storage-guard.sh" anchor . "$uuid" >/dev/null || exit 1
+          [[ "$(bash "$SCRIPT_DIR/storage-guard.sh" filesystem "$d")" == "$base_device" ]] || exit 1
+          bash "$SCRIPT_DIR/storage-guard.sh" no-child-mounts "$base/$d" || exit 1
+          "${sudo_cmd[@]}" find "$d" -xdev -exec chcon -h -t container_file_t -l s0 -- {} +
+        fi
       ) || die "Could not apply the SELinux container-file label to $base/$d"
     fi
   done
@@ -3616,17 +3631,48 @@ cmd_load_images() {
 }
 
 # ─── start ────────────────────────────────────────────────────────────────────
+ensure_runtime_identity_bootstrapped() {
+  [[ -f "$ENV_FILE" ]] && identity_profile_enabled || return 0
+  local need_bootstrap=false id_state=""
+  if [[ -f "$SCRIPT_DIR/auth/.config-applied.json" ]] \
+      && grep -q '"identity_bootstrap_pending"' "$SCRIPT_DIR/auth/.config-applied.json" 2>/dev/null; then
+    need_bootstrap=true
+  elif [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" ]]; then
+    if [[ ! -f "$SCRIPT_DIR/auth/keycloak/krate-realm.json" || ! -f "$SCRIPT_DIR/auth/keycloak/db-tls/ca.crt" ]]; then
+      need_bootstrap=true
+    else
+      id_state="$(identity_state)" || return $?
+      [[ "$id_state" == pristine ]] && need_bootstrap=true
+    fi
+  fi
+  $need_bootstrap || return 0
+  info "Bootstrapping required Keycloak identity stack before cluster startup..."
+  cmd_identity_up
+  if declare -F _ops_py >/dev/null 2>&1 && declare -F _ops_common_args >/dev/null 2>&1; then
+    local -a common_args=()
+    mapfile -t common_args < <(_ops_common_args)
+    _ops_py config-clear-pending "${common_args[@]}" --scope identity >/dev/null 2>&1 || true
+  fi
+}
+
 cmd_start() {
   identity_lock_if_enabled
   prepare
   ensure_data_dirs
   local svc="${1:-}"
+  ensure_runtime_identity_bootstrapped
   if [[ -n "$svc" ]]; then
     info "Starting $svc..."
     compose_cmd up -d "$svc"
   else
     info "Starting cluster..."
-    compose_cmd up -d
+    KRATE_COMPOSE_PREFLIGHT_OK=false
+    if ! compose_cmd up -d; then
+      [[ "${KRATE_COMPOSE_PREFLIGHT_OK:-false}" == true ]] || return 1
+      info "Retrying cluster startup after initial service transition..."
+      sleep 3
+      compose_cmd up -d
+    fi
     echo ""
     cmd_health || true      # wait for the cluster to settle, then show final health
     # A stopped-broker auth change is staged; reconcile any attached monitoring
@@ -3653,6 +3699,7 @@ cmd_stop() {
 
 # ─── restart ──────────────────────────────────────────────────────────────────
 cmd_restart() {
+  (( $# <= 1 )) || die "Usage: krate restart [service]"
   require_compose; require_compose_file; require_env
   identity_lock_if_enabled
   ensure_cert   # proxy won't start without a TLS cert (e.g. after a cert swap)
@@ -3805,7 +3852,7 @@ cmd_health() {
       label="${GREEN}healthy${RESET}"
     elif [[ "$health" == "none" && "$status" == "running" && "$restarting" != true ]]; then
       label="${GREEN}running${RESET}"
-    elif [[ "$health" == "starting" && "$restarting" != true && "$restarts" == 0 ]]; then
+    elif [[ "$health" == "starting" && "$restarting" != true && ( "$restarts" == 0 || "$wait" == true ) ]]; then
       label="${YELLOW}starting${RESET}"
       all_ok=false
     else
@@ -3994,12 +4041,14 @@ cmd_clear_cluster() {
     [[ "$confirm" == "yes" ]] || die "Aborted."
   fi
 
+  operation_lock "clear-cluster"
+
   epc_require_storage || die "EPC storage preflight failed; cluster was not cleared."
 
   # Stage 1: Teardown monitoring stack and purge monitoring volumes
   if [[ -d "$MONITOR_DIR" ]]; then
     info "Stage 1/2: Tearing down monitoring stack and purging volumes..."
-    cmd_monitor down -v 2>/dev/null || warn "Monitoring teardown encountered non-fatal issues or was not running"
+    (cmd_monitor down -v) 2>/dev/null || warn "Monitoring teardown encountered non-fatal issues or was not running"
   fi
 
   # Stage 2: Teardown cluster & identity services and purge Docker volumes
@@ -4031,11 +4080,17 @@ epc_clear_data_dirs() (
     [[ ! -e "$d" ]] && continue
     [[ -d "$d" && "$(bash "$SCRIPT_DIR/storage-guard.sh" filesystem "$d")" == "$base_device" ]] || return 1
     (
-      cd -- "$d" || exit 1
-      bash "$SCRIPT_DIR/storage-guard.sh" anchor . "$uuid" >/dev/null || exit 1
-      # find -xdev alone would still traverse same-filesystem bind mounts.
-      bash "$SCRIPT_DIR/storage-guard.sh" no-child-mounts "$base/$d" || exit 1
-      "${sudo_cmd[@]}" find . -mindepth 1 -xdev -depth -delete
+      if cd -- "$d" 2>/dev/null; then
+        bash "$SCRIPT_DIR/storage-guard.sh" anchor . "$uuid" >/dev/null || exit 1
+        # find -xdev alone would still traverse same-filesystem bind mounts.
+        bash "$SCRIPT_DIR/storage-guard.sh" no-child-mounts "$base/$d" || exit 1
+        "${sudo_cmd[@]}" find . -mindepth 1 -xdev -depth -delete
+      else
+        bash "$SCRIPT_DIR/storage-guard.sh" anchor . "$uuid" >/dev/null || exit 1
+        [[ "$(bash "$SCRIPT_DIR/storage-guard.sh" filesystem "$d")" == "$base_device" ]] || exit 1
+        bash "$SCRIPT_DIR/storage-guard.sh" no-child-mounts "$base/$d" || exit 1
+        "${sudo_cmd[@]}" find "$d" -mindepth 1 -xdev -depth -delete
+      fi
     ) || return 1
   done
   ok "EPC host broker data cleared"
@@ -4153,9 +4208,9 @@ render_revision() {
       [[ -n "$val" ]] || val="$(env_value "$key")"
       printf '%s=%s\n' "$key" "$val"
     done
-    find "$MONITOR_DIR/auth/perses" "$MONITOR_DIR/render.py" "$MONITOR_DIR/perses" \
-      "$CERT_CRT" "$CERT_KEY" -type f ! -path '*/__pycache__/*' 2>/dev/null \
-      | LC_ALL=C sort | xargs cat 2>/dev/null
+    { find "$MONITOR_DIR/auth/perses" "$MONITOR_DIR/render.py" "$MONITOR_DIR/perses" \
+      "$CERT_CRT" "$CERT_KEY" -type f ! -path '*/__pycache__/*' 2>/dev/null || true; } \
+      | LC_ALL=C sort | xargs cat 2>/dev/null || true
   } | cksum | cut -d' ' -f1
 }
 
@@ -4234,9 +4289,9 @@ perses_revision() {
       printf '%s=%s\n' "$key" "$val"
     done
     perses_site_digest
-    find "$MONITOR_DIR/auth/perses" "$MONITOR_DIR/render.py" "$MONITOR_DIR/perses" \
-      "$CERT_CRT" "$CERT_KEY" -type f ! -path '*/__pycache__/*' 2>/dev/null \
-      | LC_ALL=C sort | xargs cat 2>/dev/null
+    { find "$MONITOR_DIR/auth/perses" "$MONITOR_DIR/render.py" "$MONITOR_DIR/perses" \
+      "$CERT_CRT" "$CERT_KEY" -type f ! -path '*/__pycache__/*' 2>/dev/null || true; } \
+      | LC_ALL=C sort | xargs cat 2>/dev/null || true
   } | cksum | cut -d' ' -f1
 }
 
@@ -4685,7 +4740,8 @@ monitor_grafana_seed_token() {
 # turned off: a service account may manage the tokens of its own account.
 grafana_admin_token() {
   local env_file="$MONITOR_DIR/.env" token_file
-  token_file="$MONITOR_DIR/$(env_value_file "$env_file" GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE)"
+  token_file="$(env_value_file "$env_file" GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE)"
+  [[ "$token_file" == /* ]] || token_file="$MONITOR_DIR/$token_file"
   [[ -f "$token_file" ]] || die "No Grafana seed token at $token_file — run: krate monitor realm"
   GRAFANA_URL="http://127.0.0.1:$(env_value_file "$env_file" GRAFANA_PORT 3000)" \
   GRAFANA_SERVICE_ACCOUNT_TOKEN="$(cat "$token_file")" \
@@ -5422,12 +5478,13 @@ cmd_doctor() {
   # On a first install they may still sit in the takeover source (`install
   # --from DIR`, or the package directory itself), which deploy_release copies
   # into KRATE_HOME; check there, so an existing certificate counts.
-  local site_dir="$SCRIPT_DIR" src
+  local site_dir="$SCRIPT_DIR" src previous_dir=""
   if is_package; then
     site_dir="$KRATE_HOME"
     ok "installs into $KRATE_HOME"
     if [[ ! -f "$KRATE_HOME/.env" ]]; then
-      for src in "${KRATE_INSTALL_FROM:-}" "$SCRIPT_DIR"; do
+      previous_dir="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$BROKER_CONTAINER" 2>/dev/null || true)"
+      for src in "${KRATE_INSTALL_FROM:-}" "$SCRIPT_DIR" "$previous_dir"; do
         if [[ -n "$src" && -f "$src/.env" ]]; then
           site_dir="$src"
           ok "site files taken over from $src"
@@ -6050,11 +6107,12 @@ cmd_lag() {
     sep
     echo ""
 
-    local groups
-    groups=$(docker exec -e KAFKA_LOG4J_OPTS= "$broker" /opt/kafka/bin/kafka-consumer-groups.sh \
+    local raw_groups groups
+    raw_groups="$(docker exec -e KAFKA_LOG4J_OPTS= "$broker" /opt/kafka/bin/kafka-consumer-groups.sh \
       ${KAFKA_ADMIN_ARGS[@]+"${KAFKA_ADMIN_ARGS[@]}"} \
       --bootstrap-server "$BOOTSTRAP" \
-      --list 2>/dev/null | grep -v "^$" | sort) || die "Failed to list consumer groups"
+      --list 2>/dev/null)" || die "Failed to list consumer groups"
+    groups="$(printf '%s\n' "$raw_groups" | grep -v "^$" | sort || true)"
 
     if [[ -z "$groups" ]]; then
       warn "No consumer groups found."
@@ -6136,11 +6194,12 @@ fix_kafka_oauth_permissions() {
   local kafka_uid=1000
   if [[ "$(uname -s)" == "Linux" ]]; then
     # On Linux, Kafka runs as uid=1000 (or KAFKA_UID if set in EPC)
-    kafka_uid="${KAFKA_UID:-1000}"
+    kafka_uid="$(env_value KAFKA_UID)"
+    kafka_uid="${kafka_uid:-${KAFKA_UID:-1000}}"
 
     # If we're not root, use sudo to chown
     local sudo_cmd=()
-    if [[ "$(id -u)" -ne 0 ]]; then
+    if [[ "$(id -u)" -ne 0 ]] && command -v sudo &>/dev/null; then
       sudo_cmd=(sudo)
     fi
 
@@ -6590,7 +6649,7 @@ cmd_kafka_auth_enable() {
   fi
 
   info "Waiting for brokers to accept authenticated connections (max 90s)..."
-  local broker start_time
+  local broker start_time ready=false
   broker=$(find_broker)
   start_time="$(date +%s)"
   while (( $(date +%s) - start_time < 90 )); do
@@ -6598,10 +6657,12 @@ cmd_kafka_auth_enable() {
       --bootstrap-server "$BOOTSTRAP" \
       --command-config /mnt/shared/config/admin.properties >/dev/null 2>&1; then
       ok "Brokers are ready"
+      ready=true
       break
     fi
     sleep 2
   done
+  [[ "$ready" == "true" ]] || die "Brokers did not become ready within 90s in oauth_ssl mode"
 
   info "Provisioning krate-exporter SCRAM user..."
   local err
@@ -6661,8 +6722,14 @@ cmd_kafka_auth_status() {
   if [[ "$auth_mode" == "oauth_ssl" ]]; then
     echo ""
     info "Checking TLS certificate..."
-    python3 "$(sso_dir)/identity.py" kafka-broker inspect-tls \
-      --output-dir "$SCRIPT_DIR/auth/kafka/oauth_ssl" || status_code=1
+    local cert_json="" cert_serial=""
+    if cert_json="$(python3 "$(sso_dir)/identity.py" kafka-broker inspect-tls \
+        --output-dir "$SCRIPT_DIR/auth/kafka/oauth_ssl")"; then
+      printf '%s\n' "$cert_json"
+      cert_serial="$(printf '%s\n' "$cert_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("serial",""))' 2>/dev/null || true)"
+    else
+      status_code=1
+    fi
 
     # Check if brokers are running and can authenticate
     broker="$(find_broker 2>/dev/null || true)"
@@ -6676,6 +6743,24 @@ cmd_kafka_auth_status() {
       else
         err "Broker is not responding to authenticated queries"
         status_code=1
+      fi
+
+      if [[ -n "$cert_serial" ]]; then
+        echo ""
+        info "Verifying on-wire external TLS listeners..."
+        local node_id tls_ok=true
+        local -a node_ids=(92 93)
+        if [[ "$KRATE_VARIANT" == kraft ]]; then node_ids+=(94 95); fi
+        for node_id in "${node_ids[@]}"; do
+          if ! kafka_tls_peer_matches "$node_id" "$cert_serial"; then
+            err "Broker kafka-$node_id external listener is not serving the expected TLS certificate"
+            tls_ok=false
+            status_code=1
+          fi
+        done
+        if $tls_ok; then
+          ok "External broker listeners are serving the expected TLS certificate"
+        fi
       fi
 
       echo ""
@@ -6919,12 +7004,12 @@ cmd_kafka_renew_tls() {
         fi
       done
       set_env_file_value "$ENV_FILE" KRATE_KAFKA_AUTH_SHA "$old_sha"
-      if (( ${#rollback_failed[@]} )); then
-        die "TLS renewal failed on kafka-$failed_node; rollback unverified on ${rollback_failed[*]}. Previous certificate files remain for recovery"
-      fi
       python3 "$sso_dir/identity.py" kafka-broker discard-previous-tls \
         --output-dir "$SCRIPT_DIR/auth/kafka/oauth_ssl" >/dev/null \
         || warn "Old certificate files were restored but the retained recovery copies could not be removed"
+      if (( ${#rollback_failed[@]} )); then
+        die "TLS renewal failed on kafka-$failed_node; rollback unverified on ${rollback_failed[*]}. Previous certificate files restored"
+      fi
       die "TLS renewal failed on kafka-$failed_node; the previous certificate is restored and verified on all brokers"
     fi
 

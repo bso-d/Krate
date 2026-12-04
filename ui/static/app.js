@@ -330,6 +330,42 @@
     modalEl.classList.remove("open");
   }
 
+  function resetSetupWizardInputs() {
+    state.wizardInstalledIdpPlan = null;
+    state.wizardDiscoveredIdp = null;
+    const fqdnInput = document.getElementById("wizard-input-fqdn");
+    const httpsPortInput = document.getElementById("wizard-input-https-port");
+    const httpPortInput = document.getElementById("wizard-input-http-port");
+    const uiPassInput = document.getElementById("wizard-input-ui-pass");
+    const issuerInput = document.getElementById("wizard-input-idp-issuer");
+    const clientIdInput = document.getElementById("wizard-input-idp-client-id");
+    const clientSecretInput = document.getElementById("wizard-input-idp-client-secret");
+    const adminGroupInput = document.getElementById("wizard-input-idp-admin-group");
+    const viewerGroupInput = document.getElementById("wizard-input-idp-viewer-group");
+    const trustSelect = document.getElementById("wizard-select-idp-truststore");
+    const mfaClaimNameInput = document.getElementById("wizard-input-idp-mfa-claim-name");
+    const mfaClaimValInput = document.getElementById("wizard-input-idp-mfa-claim-value");
+    if (fqdnInput) fqdnInput.value = "";
+    if (httpsPortInput) httpsPortInput.value = "443";
+    if (httpPortInput) httpPortInput.value = "80";
+    if (uiPassInput) uiPassInput.value = "";
+    if (issuerInput) issuerInput.value = "";
+    if (clientIdInput) clientIdInput.value = "";
+    if (clientSecretInput) clientSecretInput.value = "";
+    if (adminGroupInput) adminGroupInput.value = "KRATE_ADMINS";
+    if (viewerGroupInput) viewerGroupInput.value = "KRATE_VIEWERS";
+    if (trustSelect) trustSelect.value = "local";
+    if (mfaClaimNameInput) mfaClaimNameInput.value = "";
+    if (mfaClaimValInput) mfaClaimValInput.value = "";
+    document.querySelectorAll('input[name="wizard-idp-mfa"]').forEach((r) => {
+      r.checked = false;
+    });
+    const statusBox = document.getElementById("wizard-discovery-status");
+    const detailsBox = document.getElementById("wizard-discovery-details");
+    if (statusBox) statusBox.style.display = "none";
+    if (detailsBox) detailsBox.innerHTML = "";
+  }
+
   function setupModals() {
     // Backdrop clicks close modal (if not clicked inside dialog)
     document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
@@ -560,16 +596,20 @@
       if (!planDiv) return;
 
       let html = `
-        <div class="summary-item mb-1"><strong>Selected Architecture:</strong> <code>${preset}</code></div>
-        <div class="summary-item mb-1"><strong>Cluster FQDN / Domain:</strong> <code>${fqdn}</code></div>
-        <div class="summary-item mb-1"><strong>Nginx HTTPS Port:</strong> <code>${httpsPort}</code></div>
+        <div class="summary-item mb-1"><strong>Selected Architecture:</strong> <code>${escapeHtml(preset)}</code></div>
+        <div class="summary-item mb-1"><strong>Cluster FQDN / Domain:</strong> <code>${escapeHtml(fqdn)}</code></div>
+        <div class="summary-item mb-1"><strong>Nginx HTTPS Port:</strong> <code>${escapeHtml(httpsPort)}</code></div>
       `;
       if (preset === "ping_federate") {
         const issuer = document.getElementById("wizard-input-idp-issuer")?.value.trim() || "(unconfigured)";
         const clientId = document.getElementById("wizard-input-idp-client-id")?.value.trim() || "krate-keycloak";
+        const mfaChoice = document.querySelector('input[name="wizard-idp-mfa"]:checked')?.value;
+        const mfaSummary = mfaChoice === "claim" ? "Require the configured ID token claim"
+          : mfaChoice === "ping" ? "PingFederate enforces MFA without a claim" : "Selection required";
         html += `
-          <div class="summary-item mb-1"><strong>PingFederate Issuer:</strong> <code>${issuer}</code></div>
-          <div class="summary-item mb-1"><strong>OIDC Client ID:</strong> <code>${clientId}</code></div>
+          <div class="summary-item mb-1"><strong>PingFederate Issuer:</strong> <code>${escapeHtml(issuer)}</code></div>
+          <div class="summary-item mb-1"><strong>OIDC Client ID:</strong> <code>${escapeHtml(clientId)}</code></div>
+          <div class="summary-item mb-1"><strong>MFA stance:</strong> ${mfaSummary}</div>
           <div class="summary-item mb-1"><strong>Dual-Run OIDC Watcher:</strong> <code>Enabled (idp-watch)</code></div>
         `;
       }
@@ -577,6 +617,7 @@
     }
 
     dom.btnOpenSetupWizard?.addEventListener("click", async () => {
+      resetSetupWizardInputs();
       setWizardStep(1);
       openModal(dom.modalSetupWizard);
       try {
@@ -592,6 +633,41 @@
         }
       } catch (e) {
         console.warn("Host info fetch error:", e);
+      }
+      try {
+        const config = await apiGet("/api/v1/config");
+        const current = config?.env || {};
+        const idpPlan = config?.idp_plan || null;
+        state.wizardInstalledIdpPlan = idpPlan;
+        const adminGroup = document.getElementById("wizard-input-idp-admin-group");
+        const viewerGroup = document.getElementById("wizard-input-idp-viewer-group");
+        const trustSelect = document.getElementById("wizard-select-idp-truststore");
+        const issuerInput = document.getElementById("wizard-input-idp-issuer");
+        const clientIdInput = document.getElementById("wizard-input-idp-client-id");
+        const mfaClaimNameInput = document.getElementById("wizard-input-idp-mfa-claim-name");
+        const mfaClaimValInput = document.getElementById("wizard-input-idp-mfa-claim-value");
+        const fqdnInput = document.getElementById("wizard-input-fqdn");
+        const httpsPortInput = document.getElementById("wizard-input-https-port");
+        const httpPortInput = document.getElementById("wizard-input-http-port");
+        if (adminGroup) adminGroup.value = idpPlan?.admin_group || current.KEYCLOAK_ADMIN_GROUP || "KRATE_ADMINS";
+        if (viewerGroup) viewerGroup.value = idpPlan?.viewer_group || current.KEYCLOAK_VIEWER_GROUP || "KRATE_VIEWERS";
+        if (trustSelect) trustSelect.value = idpPlan?.idp_truststore || "local";
+        if (issuerInput && idpPlan?.issuer) issuerInput.value = idpPlan.issuer;
+        if (clientIdInput && idpPlan?.client_id) clientIdInput.value = idpPlan.client_id;
+        if (idpPlan?.mfa_claim_name && idpPlan?.mfa_claim_value) {
+          if (mfaClaimNameInput) mfaClaimNameInput.value = idpPlan.mfa_claim_name;
+          if (mfaClaimValInput) mfaClaimValInput.value = idpPlan.mfa_claim_value;
+          const claimRadio = document.querySelector('input[name="wizard-idp-mfa"][value="claim"]');
+          if (claimRadio) claimRadio.checked = true;
+        } else if (idpPlan?.mfa_not_asserted === true) {
+          const pingRadio = document.querySelector('input[name="wizard-idp-mfa"][value="ping"]');
+          if (pingRadio) pingRadio.checked = true;
+        }
+        if (fqdnInput && current["KAFKA_UI_FQDN"]) fqdnInput.value = current["KAFKA_UI_FQDN"];
+        if (httpsPortInput && current["KAFKA_UI_HTTPS_PORT"]) httpsPortInput.value = current["KAFKA_UI_HTTPS_PORT"];
+        if (httpPortInput && current["KAFKA_UI_HTTP_PORT"]) httpPortInput.value = current["KAFKA_UI_HTTP_PORT"];
+      } catch (e) {
+        console.warn("Configuration fetch error:", e);
       }
     });
 
@@ -626,22 +702,31 @@
       try {
         const res = await apiPost("/api/v1/auth/discover", { issuer_url: issuerVal });
         if (res && res.status === "ok") {
+          state.wizardDiscoveredIdp = {
+            issuer: issuerVal,
+            authorization_url: res.authorization_endpoint || "",
+            token_url: res.token_endpoint || "",
+            userinfo_url: res.userinfo_endpoint || "",
+            jwks_url: res.jwks_uri || "",
+          };
           showToast("OIDC Discovery successful!", "success");
           if (detailsBox) {
             detailsBox.innerHTML = `
               <div class="text-success font-semibold mb-1">✓ Discovered Endpoints:</div>
-              <div class="text-xs"><strong>Auth:</strong> ${res.authorization_endpoint || "N/A"}</div>
-              <div class="text-xs"><strong>Token:</strong> ${res.token_endpoint || "N/A"}</div>
-              <div class="text-xs"><strong>JWKS:</strong> ${res.jwks_uri || "N/A"}</div>
+              <div class="text-xs"><strong>Auth:</strong> ${escapeHtml(res.authorization_endpoint || "N/A")}</div>
+              <div class="text-xs"><strong>Token:</strong> ${escapeHtml(res.token_endpoint || "N/A")}</div>
+              <div class="text-xs"><strong>JWKS:</strong> ${escapeHtml(res.jwks_uri || "N/A")}</div>
             `;
           }
         } else {
+          state.wizardDiscoveredIdp = null;
           showToast(res?.error || "Discovery failed", "error");
-          if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Discovery Error: ${res?.error || "Endpoint unreachable"}</span>`;
+          if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Discovery Error: ${escapeHtml(res?.error || "Endpoint unreachable")}</span>`;
         }
       } catch (err) {
+        state.wizardDiscoveredIdp = null;
         showToast(`Discovery error: ${err.message}`, "error");
-        if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Network Error: ${err.message}</span>`;
+        if (detailsBox) detailsBox.innerHTML = `<span class="text-danger">Network Error: ${escapeHtml(err.message)}</span>`;
       }
     });
 
@@ -649,18 +734,52 @@
       const presetRadio = document.querySelector('input[name="wizard-preset"]:checked');
       const presetId = presetRadio ? presetRadio.value : "standalone";
       const fqdn = document.getElementById("wizard-input-fqdn")?.value.trim() || "";
+      const httpsPort = document.getElementById("wizard-input-https-port")?.value.trim() || "";
+      const httpPort = document.getElementById("wizard-input-http-port")?.value.trim() || "";
       const uiPass = document.getElementById("wizard-input-ui-pass")?.value || "";
       const overrides = {};
       if (fqdn) overrides.fqdn = fqdn;
+      if (httpsPort) overrides.KAFKA_UI_HTTPS_PORT = httpsPort;
+      if (httpPort) overrides.KAFKA_UI_HTTP_PORT = httpPort;
       if (uiPass) overrides.kafka_ui_password = uiPass;
 
       if (presetId === "ping_federate") {
+        const idpIssuer = document.getElementById("wizard-input-idp-issuer")?.value.trim() || "";
+        if (idpIssuer) {
+          overrides.idp_issuer = idpIssuer;
+          if (state.wizardDiscoveredIdp && state.wizardDiscoveredIdp.issuer === idpIssuer) {
+            if (state.wizardDiscoveredIdp.authorization_url) overrides.authorization_url = state.wizardDiscoveredIdp.authorization_url;
+            if (state.wizardDiscoveredIdp.token_url) overrides.token_url = state.wizardDiscoveredIdp.token_url;
+            if (state.wizardDiscoveredIdp.userinfo_url) overrides.userinfo_url = state.wizardDiscoveredIdp.userinfo_url;
+            if (state.wizardDiscoveredIdp.jwks_url) overrides.jwks_url = state.wizardDiscoveredIdp.jwks_url;
+          }
+        }
+        const idpClientId = document.getElementById("wizard-input-idp-client-id")?.value.trim() || "";
+        if (idpClientId) overrides.idp_client_id = idpClientId;
         const secret = document.getElementById("wizard-input-idp-client-secret")?.value;
         if (secret) overrides.ping_client_secret = secret;
         const adminGroup = document.getElementById("wizard-input-idp-admin-group")?.value.trim();
-        if (adminGroup) overrides.KEYCLOAK_ADMIN_GROUP = adminGroup;
+        if (adminGroup) overrides.idp_admin_group = adminGroup;
         const viewerGroup = document.getElementById("wizard-input-idp-viewer-group")?.value.trim();
-        if (viewerGroup) overrides.KEYCLOAK_VIEWER_GROUP = viewerGroup;
+        if (viewerGroup) overrides.idp_viewer_group = viewerGroup;
+        const idpTruststore = document.getElementById("wizard-select-idp-truststore")?.value.trim();
+        if (idpTruststore) overrides.idp_truststore = idpTruststore;
+        const mfaChoice = document.querySelector('input[name="wizard-idp-mfa"]:checked')?.value;
+        if (mfaChoice === "claim") {
+          const claimName = document.getElementById("wizard-input-idp-mfa-claim-name")?.value.trim() || "";
+          const claimValue = document.getElementById("wizard-input-idp-mfa-claim-value")?.value.trim() || "";
+          if (!claimName || !claimValue) {
+            showToast("Enter both the MFA claim name and required value", "warning");
+            return;
+          }
+          overrides.mfa_claim_name = claimName;
+          overrides.mfa_claim_value = claimValue;
+        } else if (mfaChoice === "ping") {
+          overrides.mfa_not_asserted = true;
+        } else {
+          showToast("Choose how PingFederate proves MFA", "warning");
+          return;
+        }
       }
 
       clearCredentials();
@@ -671,17 +790,22 @@
           overrides: overrides,
         };
         const res = await apiPost("/api/v1/presets/apply", payload);
-        if (res && (res.status === "ok" || res.config_revision)) {
+        if (res && res.state === "succeeded") {
           closeModal(dom.modalSetupWizard);
           showToast("Configuration preset applied successfully!", "success");
-          fetchStatus();
+          await fetchStatus();
         } else {
           showToast(res?.error || "Failed to apply preset", "error");
         }
       } catch (err) {
-        showToast(`Preset apply error: ${err.message}`, "error");
+        if (err.data?.state === "recovery_required") {
+          showToast("Configuration needs recovery. Open Configuration and select Recover.", "error");
+          await fetchConfig();
+        } else {
+          showToast(`Preset apply error: ${err.message}`, "error");
+        }
       } finally {
-        fetchCredentials();
+        await fetchCredentials();
       }
     });
 
@@ -1109,6 +1233,75 @@
     });
   }
 
+  function updateSsoPipelineStages(status, stageOutcomes = null) {
+    if (dom.ssoPipelineStatus) {
+      if (status === "running") {
+        dom.ssoPipelineStatus.textContent = "Orchestrating...";
+        dom.ssoPipelineStatus.className = "badge badge-warning";
+      } else if (status === "succeeded") {
+        dom.ssoPipelineStatus.textContent = "Completed";
+        dom.ssoPipelineStatus.className = "badge badge-success";
+      } else if (status === "failed") {
+        dom.ssoPipelineStatus.textContent = "Failed";
+        dom.ssoPipelineStatus.className = "badge badge-danger";
+      } else {
+        dom.ssoPipelineStatus.textContent = "Ready to Execute";
+        dom.ssoPipelineStatus.className = "badge badge-neutral";
+      }
+    }
+    let outcomes = null;
+    if (stageOutcomes && typeof stageOutcomes === "object") {
+      if (stageOutcomes.stages && typeof stageOutcomes.stages === "object") {
+        outcomes = stageOutcomes.stages;
+      } else if (
+        stageOutcomes.result &&
+        typeof stageOutcomes.result === "object" &&
+        stageOutcomes.result.stages &&
+        typeof stageOutcomes.result.stages === "object"
+      ) {
+        outcomes = stageOutcomes.result.stages;
+      } else {
+        outcomes = stageOutcomes;
+      }
+    }
+    const stageKeys = ["preflight", "realm", "auth_plan", "reconcile", "verify"];
+    for (let i = 1; i <= 5; i++) {
+      const stageEl = document.getElementById(`sso-stage-${i}`);
+      const iconEl = document.getElementById(`stage-icon-${i}`);
+      const rawOutcome = outcomes
+        ? outcomes[String(i)] ?? outcomes[i] ?? outcomes[`stage_${i}`] ?? outcomes[stageKeys[i - 1]] ?? null
+        : null;
+      const stageStatus = typeof rawOutcome === "string" ? rawOutcome.toLowerCase() : null;
+
+      let stageClass = "pipeline-stage";
+      let stageIcon = "○";
+      if (stageStatus === "succeeded" || stageStatus === "completed") {
+        stageClass = "pipeline-stage completed";
+        stageIcon = "✓";
+      } else if (stageStatus === "failed" || stageStatus === "error") {
+        stageClass = "pipeline-stage error";
+        stageIcon = "✗";
+      } else if (
+        stageStatus === "skipped" ||
+        stageStatus === "not_applicable" ||
+        stageStatus === "not_selected"
+      ) {
+        stageClass = "pipeline-stage skipped";
+        stageIcon = "—";
+      } else if (stageStatus === "running" || stageStatus === "active" || (!outcomes && status === "running")) {
+        stageClass = "pipeline-stage active";
+        stageIcon = "⋯";
+      }
+
+      if (stageEl) {
+        stageEl.className = stageClass;
+      }
+      if (iconEl) {
+        iconEl.textContent = stageIcon;
+      }
+    }
+  }
+
   function connectJobStream(jobId) {
     if (state.sseSource) {
       state.sseSource.close();
@@ -1133,7 +1326,9 @@
         if (payload.seq) {
           state.lastEventId = payload.seq;
         }
-        appendTerminalLine(payload.text || "", payload.stream || "stdout");
+        const streamName = payload.stream || "stdout";
+        const lineText = payload.text || "";
+        appendTerminalLine(lineText, streamName);
       } catch (e) {
         appendTerminalLine(event.data);
       }
@@ -1141,10 +1336,16 @@
 
     source.addEventListener("done", (event) => {
       let finishedSucceeded = false;
+      let ssoStageOutcomes = null;
       try {
         const payload = JSON.parse(event.data);
         const isSuccess = payload.status === "succeeded";
         finishedSucceeded = isSuccess;
+        if (payload.stages && typeof payload.stages === "object") {
+          ssoStageOutcomes = payload.stages;
+        } else if (payload.result && typeof payload.result === "object" && payload.result.stages) {
+          ssoStageOutcomes = payload.result.stages;
+        }
         appendTerminalLine(`\n[System] Job finished with status: ${payload.status} (exit code: ${payload.exit_code})`, isSuccess ? "stdout" : "stderr");
 
         // Handle ephemeral one-time credentials
@@ -1178,6 +1379,14 @@
           }
         } else if (finishedAction === "clear_images") {
           delete state.setupJobResults["load-images"];
+        }
+        if (
+          finishedAction === "sso_orchestrate" ||
+          finishedAction.startsWith("sso-orchestrate-") ||
+          finishedAction === "auth_transition" ||
+          finishedAction === "auth_fallback"
+        ) {
+          updateSsoPipelineStages(finishedSucceeded ? "succeeded" : "failed", ssoStageOutcomes);
         }
         source.close();
         state.sseSource = null;
@@ -1438,7 +1647,7 @@
       }
     }
     if (dom.stepInstallDesc) {
-      const dataDir = doctorData?.checks?.find((c) => c.name === "EPC Data Directory");
+      const dataDir = doctorData?.checks?.find((c) => c.name === "EPC Data Mount" || c.name === "EPC Data Directory");
       dom.stepInstallDesc.textContent = dataDir?.status === "error"
         ? "EPC data path missing: mount the data disk before Install; see the package guide"
         : statusData.is_package
@@ -1564,17 +1773,32 @@
       const mKcP = document.getElementById("rev-pass-keycloak");
       if (mKcP) mKcP.value = kcPass;
 
-      if (res.ui?.url && document.getElementById("rev-link-kafbat")) {
-        document.getElementById("rev-link-kafbat").href = res.ui.url;
-        document.getElementById("rev-link-kafbat").textContent = res.ui.url;
+      if (res.ui?.url) {
+        if (document.getElementById("rev-link-kafbat")) {
+          document.getElementById("rev-link-kafbat").href = res.ui.url;
+          document.getElementById("rev-link-kafbat").textContent = res.ui.url;
+        }
+        if (document.getElementById("cred-link-kafbat")) {
+          document.getElementById("cred-link-kafbat").href = res.ui.url;
+        }
       }
-      if (res.monitoring?.grafana_url && document.getElementById("rev-link-grafana")) {
-        document.getElementById("rev-link-grafana").href = res.monitoring.grafana_url;
-        document.getElementById("rev-link-grafana").textContent = res.monitoring.grafana_url;
+      if (res.monitoring?.grafana_url) {
+        if (document.getElementById("rev-link-grafana")) {
+          document.getElementById("rev-link-grafana").href = res.monitoring.grafana_url;
+          document.getElementById("rev-link-grafana").textContent = res.monitoring.grafana_url;
+        }
+        if (document.getElementById("cred-link-grafana")) {
+          document.getElementById("cred-link-grafana").href = res.monitoring.grafana_url;
+        }
       }
-      if (res.monitoring?.perses_url && document.getElementById("rev-link-perses")) {
-        document.getElementById("rev-link-perses").href = res.monitoring.perses_url;
-        document.getElementById("rev-link-perses").textContent = res.monitoring.perses_url;
+      if (res.monitoring?.perses_url) {
+        if (document.getElementById("rev-link-perses")) {
+          document.getElementById("rev-link-perses").href = res.monitoring.perses_url;
+          document.getElementById("rev-link-perses").textContent = res.monitoring.perses_url;
+        }
+        if (document.getElementById("cred-link-perses")) {
+          document.getElementById("cred-link-perses").href = res.monitoring.perses_url;
+        }
       }
       if (dom.btnCopyAllCreds) dom.btnCopyAllCreds.disabled = false;
       for (const btn of document.querySelectorAll(".btn-cred-copy")) {
@@ -1848,10 +2072,10 @@
       if (search && !name.includes(search) && !ports.includes(search)) {
         return false;
       }
-      if (activeFilter === "brokers") return name.includes("broker") || name.includes("kafka-");
-      if (activeFilter === "ui-proxy") return name.includes("ui") || name.includes("proxy");
-      if (activeFilter === "identity") return name.includes("keycloak") || name.includes("idp");
-      if (activeFilter === "monitoring") return name.includes("prometheus") || name.includes("grafana") || name.includes("perses") || name.includes("loki") || name.includes("exporter") || name.includes("alertmanager") || name.includes("fluent") || name.includes("victoria") || name.includes("discovery");
+      if (activeFilter === "brokers") return (name.includes("broker") || name.includes("kafka-")) && !name.includes("kafka-security") && !name.includes("kafka-exporter") && !name.includes("kafka-ui");
+      if (activeFilter === "ui-proxy") return (name.includes("ui") || name.includes("kafbat") || name.includes("proxy")) && !name.includes("oauth2-proxy");
+      if (activeFilter === "identity") return name.includes("keycloak") || (name.includes("idp") && !name.includes("idp-wait"));
+      if (activeFilter === "monitoring") return name.includes("prometheus") || name.includes("grafana") || name.includes("perses") || name.includes("loki") || name.includes("exporter") || name.includes("alertmanager") || name.includes("fluent") || name.includes("victoria") || name.includes("discovery") || name.includes("kafka-security") || name.includes("oauth2-proxy") || name.includes("monitoring-init") || name.includes("idp-wait");
       return true;
     });
 
@@ -1924,11 +2148,21 @@
           "prometheus",
           "grafana",
           "loki",
+          "loki-gateway",
+          "log-discovery",
+          "fluent-bit",
           "promtail",
           "alertmanager",
           "kafka-exporter",
+          "kafka-security",
           "node-exporter",
+          "monitoring-init",
+          "idp-wait",
+          "victorialogs",
+          "perses-migrate",
           "perses",
+          "perses-seed",
+          "perses-gateway",
           "oauth2-proxy",
           "perses-sync",
         ].includes(svcName);
@@ -2810,15 +3044,17 @@
       const newWs = e.target.value;
       state.workspaceSwitchPending = true;
       updateWorkspaceSelectorLock();
-      clearCredentials();
       const credentialsModalButton = document.getElementById("btn-open-credentials-modal");
-      if (credentialsModalButton) credentialsModalButton.disabled = true;
       try {
+        clearCredentials();
+        resetSetupWizardInputs();
+        if (credentialsModalButton) credentialsModalButton.disabled = true;
         await apiFetch("/api/v1/workspaces/switch", {
           method: "POST",
           body: { workspace: newWs },
         });
         clearCredentials();
+        resetSetupWizardInputs();
         state.kafkaClientStatus = null;
         state.setupJobResults = {};
         state.kafkaClientCheckedId = null;
@@ -3096,7 +3332,7 @@
       const mode = dom.selectSsoMode.value;
       try {
         showToast(`Starting SSO orchestration for ${target}...`, "info");
-        dom.ssoPipelineStatus.textContent = "Orchestrating...";
+        updateSsoPipelineStages("running");
         const res = await apiFetch("/api/v1/sso/orchestrate", {
           method: "POST",
           body: { target, mode },
@@ -3111,13 +3347,17 @@
         updateWorkspaceSelectorLock(true);
         connectJobStream(res.job_id);
       } catch (err) {
+        updateSsoPipelineStages("failed");
         showToast(`SSO orchestrator error: ${err.message}`, "danger");
       }
     });
 
-    dom.btnSsoFallback?.addEventListener("click", () => {
+    dom.btnSsoFallback?.addEventListener("click", async () => {
       const target = dom.selectSsoTarget?.value || "both";
-      triggerJob("auth_fallback", { target, mode: "local" });
+      const job = await triggerJob("auth_fallback", { target, mode: "local" });
+      if (job && job.job_id) {
+        updateSsoPipelineStages("running");
+      }
     });
 
     // Observability & Monitoring actions

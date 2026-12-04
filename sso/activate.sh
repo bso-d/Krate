@@ -21,12 +21,14 @@ apply_auth() {
     die "Keycloak is not ready. Run: krate identity up (then: krate identity status)"
   fi
   # Render into the validator's stdin: credentials never reach terminal output.
-  compose_cmd config --format json | python3 "$sso_dir/preflight.py" --directory "$SCRIPT_DIR" --mode "$mode"
+  compose_cmd config --format json | python3 "$sso_dir/preflight.py" --directory "$SCRIPT_DIR" --mode "$mode" || return $?
   if [[ "$mode" == runtime.yml ]]; then
     # Keycloak and its realm change below: the same lock the identity commands hold.
     identity_lock
-    local kc_before kc_after trust_changed=false
+    local kc_before kc_after trust_changed=false prev_theme_sha prev_trust_sha
     kc_before="$(compose_cmd ps -q keycloak)"
+    prev_theme_sha="$(env_value KRATE_KEYCLOAK_THEME_SHA)"
+    prev_trust_sha="$(env_value KRATE_TRUSTSTORE_SHA)"
     local theme_dir="$sso_dir/theme/krate" theme_sha=""
     if [[ -d "$theme_dir" ]]; then
       theme_sha="$(python3 -c 'import hashlib, sys; from pathlib import Path; p=Path(sys.argv[1]); h=hashlib.sha256(); [h.update(f.read_bytes()) for f in sorted(p.rglob("*")) if f.is_file()]; print(h.hexdigest()[:32])' "$theme_dir" 2>/dev/null || echo "")"
@@ -36,7 +38,11 @@ apply_auth() {
       trust_changed=true
       info "Trust material in auth/keycloak/truststores changed; recreating Keycloak..."
     fi
-    compose_cmd up -d --pull never --no-build --no-deps --wait --wait-timeout "$timeout" keycloak
+    if ! compose_cmd up -d --pull never --no-build --no-deps --wait --wait-timeout "$timeout" keycloak; then
+      [[ "$(env_value KRATE_KEYCLOAK_THEME_SHA)" == "$prev_theme_sha" ]] || set_env_file_value "$ENV_FILE" KRATE_KEYCLOAK_THEME_SHA "$prev_theme_sha"
+      [[ "$(env_value KRATE_TRUSTSTORE_SHA)" == "$prev_trust_sha" ]] || set_env_file_value "$ENV_FILE" KRATE_TRUSTSTORE_SHA "$prev_trust_sha"
+      return 1
+    fi
     kc_after="$(compose_cmd ps -q keycloak)"
     if [[ "$kc_before" == "$kc_after" && -n "$kc_before" ]]; then
       ok "Keycloak unchanged (same trust material and image)"
@@ -74,16 +80,16 @@ print(h.hexdigest()[:32])' "$sso_dir/idp_watch.py" "$SCRIPT_DIR/$IDENTITY_IDP_PL
       ok "IdP reachability watcher reconciled (idp-watch)"
     else
       local watch_cid
-      watch_cid="$(compose_cmd ps -q idp-watch 2>/dev/null || echo "")"
+      watch_cid="$(identity_compose --profile idp-watch ps -q idp-watch 2>/dev/null || echo "")"
       if [[ -n "$watch_cid" ]]; then
-        compose_cmd stop idp-watch >/dev/null 2>&1 || true
+        identity_compose --profile idp-watch stop idp-watch >/dev/null 2>&1 || true
       fi
     fi
   else
     local watch_cid
-    watch_cid="$(compose_cmd ps -q idp-watch 2>/dev/null || echo "")"
+    watch_cid="$(identity_compose --profile idp-watch ps -q idp-watch 2>/dev/null || echo "")"
     if [[ -n "$watch_cid" ]]; then
-      compose_cmd stop idp-watch >/dev/null 2>&1 || true
+      identity_compose --profile idp-watch stop idp-watch >/dev/null 2>&1 || true
     fi
   fi
   # Only kafka-ui is recreated below, and it depends on healthy brokers.

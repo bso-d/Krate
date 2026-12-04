@@ -292,7 +292,10 @@ Run these in the installation directory (`/opt/krate/kraft` or `/opt/krate/epc`)
 | `./krate lag [group]` | Shows how many messages consumer groups (or one named group) still need to read |
 | `./krate stop` / `./krate start` | Stops or starts services, keeping stored messages |
 | `./krate down` | Removes containers while keeping stored messages |
-| `./krate config {get\|set\|list}` | Reads or updates settings in `.env` (for example `./krate config set KAFKA_UI_FQDN=kafka.example.com`) |
+| `./krate clear-cluster [-y\|--yes]` / `./krate clear-images [-y\|--yes]` | Purges cluster containers, volumes, and networks, or removes Krate-owned container images |
+| `./krate load-images` | Loads bundled container image archives from `images/` using `images.lock.tsv` |
+| `./krate studio` / `./krate service {install\|uninstall\|status}` | Launches the Krate Studio web control plane or manages its `krate-studio@<edition>.service` systemd unit |
+| `./krate config {show\|set\|plan\|draft\|apply\|recover}` | Reads, stages, or applies settings in `.env` and `monitoring/.env` (for example `./krate config set KAFKA_UI_FQDN=kafka.example.com`) |
 | `./krate gen-cert` | Generates or renews the cluster TLS certificate in `certs/` |
 | `./krate help` | Lists the available commands |
 
@@ -304,7 +307,7 @@ Run these in the installation directory (`/opt/krate/kraft` or `/opt/krate/epc`)
 | `./krate identity status` | Shows identity service health |
 | `./krate identity users ...` | Manages local realm users (`list`, `add`, `enable`, `disable`, `reset-password`, `groups`, `logout`, `set-email`) |
 | `./krate identity idp-watch {status\|reset\|pause\|resume}` | Shows or controls the enterprise IdP reachability watcher and automatic local login fallback |
-| `./krate identity rotate ...` | Rotates identity and SSO secrets (`KEYCLOAK_DB_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`, `KEYCLOAK_CLI_CLIENT_SECRET`, `KEYCLOAK_KAFBAT_CLIENT_SECRET`, `KEYCLOAK_KAFBAT_KAFKA_CLIENT_SECRET`, `KEYCLOAK_IDP_WATCH_CLIENT_SECRET`, `PING_KEYCLOAK_CLIENT_SECRET --value`) |
+| `./krate identity rotate ...` / `rotate-signing-key [--prune-passive]` | Rotates identity and SSO secrets (`KEYCLOAK_DB_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`, `KEYCLOAK_CLI_CLIENT_SECRET`, `KEYCLOAK_KAFBAT_CLIENT_SECRET`, `KEYCLOAK_KAFBAT_KAFKA_CLIENT_SECRET`, `KEYCLOAK_IDP_WATCH_CLIENT_SECRET`, `PING_KEYCLOAK_CLIENT_SECRET --value`) or realm JWT signing keys |
 | `./krate identity {backup\|restore\|recover-admin}` | Backs up or restores the identity database; recovers a lost Keycloak admin login |
 | `./krate identity renew-db-tls` / `logrotate --install` | Renews the identity database certificate; hands the identity journal to the host's logrotate |
 | `./krate auth configure [--force] [--[no-]viewer-messages] [site.json]` | Plans Kafbat's Keycloak login (`auth/ui/runtime.yml`) from `.env`, and optionally PingFederate brokering from `site.json` |
@@ -578,7 +581,7 @@ make help
 make check
 ```
 
-`make check` checks Bash syntax, runs ShellCheck, validates the Compose files, the offline defaults and the identity templates and realm plan. It needs GNU Make, Bash, ShellCheck, Python 3, and the Docker Compose plugin. On macOS, run `gmake check`. `make test` and `make validate` are aliases for these same checks; they do not start a cluster.
+`make check` checks Bash syntax and Python 3.9 AST parsing (`syntax`), runs ShellCheck across all 11 CLI and helper scripts (`lint`), validates digest pinning and the Compose files (`compose-check`), enforces the offline telemetry defaults (`offline-check`), and runs the EPC storage-guard, identity templates/realm plan, Krate Studio operator, and Red Hat source-RPM verification suites (`identity-check`, `studio-operator-check`, `source-rpm-check`). It needs GNU Make, Bash, ShellCheck, Python 3, and the Docker Compose plugin. On macOS, run `gmake check`. `make test` and `make validate` are aliases for these same checks; they do not start a cluster.
 
 The [broker CI workflow](.github/workflows/broker-ci.yml) separately builds the broker images and checks message delivery on GitHub Actions. Use the installation and operations guides for checks on your target host.
 

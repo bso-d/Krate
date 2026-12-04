@@ -1314,6 +1314,8 @@
             <option value="KEYCLOAK_KAFBAT_CLIENT_SECRET">KEYCLOAK_KAFBAT_CLIENT_SECRET</option>
             <option value="KEYCLOAK_CLI_CLIENT_SECRET">KEYCLOAK_CLI_CLIENT_SECRET</option>
             <option value="KEYCLOAK_IDP_WATCH_CLIENT_SECRET">KEYCLOAK_IDP_WATCH_CLIENT_SECRET</option>
+            <option value="KEYCLOAK_KAFBAT_KAFKA_CLIENT_SECRET">KEYCLOAK_KAFBAT_KAFKA_CLIENT_SECRET</option>
+            <option value="PING_KEYCLOAK_CLIENT_SECRET">PING_KEYCLOAK_CLIENT_SECRET</option>
           </select>
         </div>
 
@@ -1648,6 +1650,28 @@
               <input type="text" id="wizard-input-idp-viewer-group" class="text-input" value="KRATE_VIEWERS">
             </div>
           </div>
+          <div class="form-group mb-3">
+            <label for="wizard-select-idp-truststore" class="form-label">IdP TLS Certificate Trust</label>
+            <select id="wizard-select-idp-truststore" class="select-input">
+              <option value="local">Local CA in auth/keycloak/truststores (Enterprise / Private CA)</option>
+              <option value="system">System JVM Truststore (Publicly Trusted CA)</option>
+            </select>
+          </div>
+          <fieldset class="form-group mb-3">
+            <legend class="form-label">How does PingFederate prove MFA?</legend>
+            <label class="block mb-2"><input type="radio" name="wizard-idp-mfa" value="claim"> Require a claim in the ID token</label>
+            <div class="form-row mb-2">
+              <div class="form-group col-6">
+                <label for="wizard-input-idp-mfa-claim-name" class="form-label">MFA claim name</label>
+                <input type="text" id="wizard-input-idp-mfa-claim-name" class="text-input" placeholder="acr">
+              </div>
+              <div class="form-group col-6">
+                <label for="wizard-input-idp-mfa-claim-value" class="form-label">Required claim value</label>
+                <input type="text" id="wizard-input-idp-mfa-claim-value" class="text-input" placeholder="otp">
+              </div>
+            </div>
+            <label class="block"><input type="radio" name="wizard-idp-mfa" value="ping"> PingFederate enforces MFA but does not assert an MFA claim</label>
+          </fieldset>
         </div>
 
         <div class="wizard-step-content" id="wizard-step-4" style="display: none;">

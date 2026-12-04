@@ -414,6 +414,73 @@ def cluster_names(clusters):
     return names
 
 
+def ui_cluster_names(edition_dir, env):
+    """Return the edition's deployed Kafbat cluster names for role planning.
+
+    EPC reads the top-level entries in kafka.clusters from kafbat.yml; KRaft
+    reads the numbered KAFKA_CLUSTERS_<n>_NAME entries from Compose. Resolve
+    Spring-style placeholders against the candidate .env, not the live file.
+    """
+    edition_dir = Path(edition_dir)
+    kafbat_path = edition_dir / 'kafbat.yml'
+    if kafbat_path.is_file():
+        kafka_indent = None
+        clusters_indent = None
+        item_indent = None
+        rows = []
+        for raw_line in kafbat_path.read_text(encoding='utf-8').splitlines():
+            line = raw_line.lstrip()
+            if not line or line.startswith('#'):
+                continue
+            indent = len(raw_line) - len(line)
+            if clusters_indent is not None and indent <= clusters_indent:
+                clusters_indent = None
+                item_indent = None
+            if kafka_indent is not None and indent <= kafka_indent:
+                kafka_indent = None
+            if kafka_indent is None:
+                if indent == 0 and re.fullmatch(r'kafka:\s*(?:#.*)?', line):
+                    kafka_indent = indent
+                continue
+            if clusters_indent is None:
+                if indent > kafka_indent and re.fullmatch(r'clusters:\s*(?:#.*)?', line):
+                    clusters_indent = indent
+                continue
+            if line.startswith('- '):
+                if item_indent is None:
+                    item_indent = indent
+                if indent == item_indent:
+                    match = re.fullmatch(r'-\s+name:\s*(.+?)\s*', line)
+                    if match:
+                        rows.append(match.group(1))
+
+        names = rows
+    else:
+        compose_path = edition_dir / 'docker-compose.yml'
+        rows = []
+        for raw_line in compose_path.read_text(encoding='utf-8').splitlines():
+            if raw_line.lstrip().startswith('#'):
+                continue
+            match = re.fullmatch(r'\s*(?:-\s*)?KAFKA_CLUSTERS_(\d+)_NAME\s*[:=]\s*(.+?)\s*', raw_line)
+            if match:
+                rows.append((int(match.group(1)), match.group(2)))
+        names = [raw for _, raw in sorted(rows)]
+
+    placeholder = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-?([^}]*))?\}')
+
+    def resolve(raw):
+        raw = raw.strip()
+        if raw.startswith(('"', "'")):
+            end_quote = raw.find(raw[0], 1)
+            if end_quote >= 0 and (not raw[end_quote + 1:].strip() or raw[end_quote + 1:].lstrip().startswith('#')):
+                raw = raw[1:end_quote]
+        else:
+            raw = raw.split(' #', 1)[0].strip()
+        return placeholder.sub(lambda placeholder_match: str(env.get(placeholder_match.group(1)) or placeholder_match.group(2) or ''), raw)
+
+    return cluster_names([resolve(raw) for raw in names])
+
+
 def runtime_settings(env, clusters, origin=None):
     """Inputs of the Kafbat plan from a parsed .env mapping and the edition's cluster list.
 
@@ -1783,6 +1850,13 @@ def cmd_runtime(args):
     return 0
 
 
+def cmd_ui_clusters(args):
+    env = read_env(args.env_file) if args.env_file.is_file() else {}
+    for name in ui_cluster_names(args.edition_dir, env):
+        print(name)
+    return 0
+
+
 def cmd_grafana_client(args):
     """The krate-grafana representation for the CLI's reconcile, or the client-differs verdict on
     Keycloak's current representation from stdin. With --with-secret the output is piped to kcadm
@@ -2183,7 +2257,7 @@ def cmd_kafka_broker(args):
         return 0
     elif args.action == 'renew-tls':
         result = kafka_broker_auth.renew_kafka_tls(
-            args.env_file, args.edition, args.output_dir, args.ca_dir
+            args.env_file, args.edition, args.output_dir, args.ca_dir, args.trust_dir
         )
         sys.stdout.write(json.dumps(result) + '\n')
         return 0
@@ -2217,6 +2291,10 @@ def main():
     kafbat.add_argument('--force', action='store_true', help='replace an existing runtime.yml that differs from the plan')
     kafbat.add_argument('--print', dest='show', action='store_true', help='also print the plan JSON')
     kafbat.set_defaults(func=cmd_runtime)
+    ui_clusters = commands.add_parser('ui-clusters', help="print the edition's deployed Kafbat cluster names")
+    ui_clusters.add_argument('--edition-dir', type=Path, required=True)
+    ui_clusters.add_argument('--env-file', type=Path, required=True)
+    ui_clusters.set_defaults(func=cmd_ui_clusters)
     tls = commands.add_parser('db-tls', help='generate CA, server certificate and pg_hba.conf for keycloak-db')
     tls.add_argument('--output-dir', type=Path, required=True)
     tls.add_argument('--renew-server', action='store_true',

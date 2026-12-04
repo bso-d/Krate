@@ -6901,7 +6901,7 @@ def check_summaries(checks):
 
 
 def check_realm_reconcile(checks):
-    """S10: identity up and restore reconcile otpPolicyLookAheadWindow on the realm and frontchannelLogout on krate-ui."""
+    """S10: identity up/restore reconcile realm token/session/OTP policy and krate-ui logout."""
     e = checks.expect
     for edition in EDITIONS:
         cli = (ROOT / edition / 'krate').read_text()
@@ -6913,8 +6913,12 @@ def check_realm_reconcile(checks):
           and restore.index('identity_reconcile_realm_policy restore') < restore.index('identity_journal restore ok'),
           f'{edition}/krate: restore must reconcile the realm policy before reporting success')
     plan = identity.realm(identity.settings(site_env('kraft')))
-    e(plan.get('otpPolicyLookAheadWindow') == 1 and next(c for c in plan['clients'] if c['clientId'] == identity.UI_CLIENT).get('frontchannelLogout') is False,
-      'the realm plan states otpPolicyLookAheadWindow 1 and krate-ui frontchannelLogout false')
+    policy_fields = ('accessTokenLifespan', 'ssoSessionIdleTimeout', 'ssoSessionMaxLifespan', 'otpPolicyLookAheadWindow')
+    wanted_policy = {key: plan[key] for key in policy_fields}
+    e(wanted_policy == {'accessTokenLifespan': 7 * 60, 'ssoSessionIdleTimeout': 11 * 60,
+                        'ssoSessionMaxLifespan': 3 * 3600, 'otpPolicyLookAheadWindow': 1}
+      and next(c for c in plan['clients'] if c['clientId'] == identity.UI_CLIENT).get('frontchannelLogout') is False,
+      'the realm plan states token/session lifetimes, OTP look-ahead 1 and krate-ui frontchannelLogout false')
     if bash_binary() is None:
         return
     ui = next(c for c in plan['clients'] if c['clientId'] == identity.UI_CLIENT)
@@ -6928,8 +6932,22 @@ identity_journal() { log "journal $*"; }
 kcadm() {
   shift
   case "$1 $2" in
-    "get realms/krate") echo "$CUR_WINDOW" ;;
-    "update realms/krate") log "update realm ${*:3}" ;;
+    "get realms/krate") echo "$CUR_REALM" ;;
+    "update realms/krate")
+      log "update realm ${*:3}"
+      if [[ "${HOLD_REALM_UPDATE:-false}" != true ]]; then
+        CUR_REALM="$(python3 -c '
+import json, sys
+realm = json.loads(sys.argv[1])
+args = sys.argv[2:]
+for idx in range(0, len(args), 2):
+    if args[idx] != "-s":
+        raise ValueError("unexpected realm update argument")
+    key, value = args[idx + 1].split("=", 1)
+    realm[key] = int(value)
+print(json.dumps(realm))' "$CUR_REALM" "${@:3}")" || return 1
+      fi
+      ;;
     "get clients/id-1") echo "$CUR_CLIENT" ;;
     "update clients/id-1") log "update client $(cat)" ;;
     "get authentication/required-actions/CONFIGURE_TOTP") echo "$CUR_TOTP" ;;
@@ -6945,7 +6963,16 @@ identity_reconcile_realm_policy "$2"
         site = Path(tmp)
         (site / 'auth/keycloak').mkdir(parents=True)
         (site / 'auth/keycloak/krate-realm.json').write_text(identity.render(plan))
-        for window, frontchannel, totp_default, command in (('0', True, True, 'up'), ('1', False, False, 'restore'), ('0', False, True, 'restore')):
+        cases = (
+            ('all drifted', {'accessTokenLifespan': 60, 'ssoSessionIdleTimeout': 120,
+                             'ssoSessionMaxLifespan': 3600, 'otpPolicyLookAheadWindow': 0}, True, True, 'up'),
+            ('unchanged', wanted_policy, False, False, 'restore'),
+            ('token drifted', dict(wanted_policy, accessTokenLifespan=60), False, False, 'up'),
+            ('session maximum drifted', dict(wanted_policy, ssoSessionMaxLifespan=3600), False, False, 'restore'),
+            ('OTP drifted', dict(wanted_policy, otpPolicyLookAheadWindow=0), False, True, 'restore'),
+            ('session idle drifted', dict(wanted_policy, ssoSessionIdleTimeout=120), False, False, 'up'),
+        )
+        for case_name, current_policy, frontchannel, totp_default, command in cases:
             calls_file = site / 'calls'
             calls_file.unlink(missing_ok=True)
             client = {'redirectUris': ui['redirectUris'], 'webOrigins': ui['webOrigins'], 'frontchannelLogout': frontchannel,
@@ -6953,15 +6980,17 @@ identity_reconcile_realm_policy "$2"
             # A Phase 1 realm: CONFIGURE_TOTP is a default action; the full representation is what Keycloak returns.
             totp = {'alias': 'CONFIGURE_TOTP', 'name': 'Configure OTP', 'providerId': 'CONFIGURE_TOTP', 'enabled': True,
                     'defaultAction': totp_default, 'priority': 10, 'config': {}}
-            result = run_bash(script, site, command, env=dict(os.environ, CALLS=str(calls_file), CUR_WINDOW=window, CUR_CLIENT=json.dumps(client),
+            result = run_bash(script, site, command, env=dict(os.environ, CALLS=str(calls_file), CUR_REALM=json.dumps(current_policy), CUR_CLIENT=json.dumps(client),
                                                               CUR_TOTP=json.dumps(totp)))
             calls = calls_file.read_text().splitlines() if calls_file.exists() else []
-            label = f'{command} with look-ahead {window}, frontchannelLogout {frontchannel}, CONFIGURE_TOTP default {totp_default}'
+            label = f'{command} with {case_name}, frontchannelLogout {frontchannel}, CONFIGURE_TOTP default {totp_default}'
             e(result.returncode == 0 and not any(line.startswith('unexpected') for line in calls), f'{label}: failed: {result.stderr.strip()[:200]} {calls}')
             realm_update = [line for line in calls if line.startswith('update realm')]
-            e(realm_update == (['update realm -s otpPolicyLookAheadWindow=1'] if window == '0' else []),
-              f'{label}: the realm look-ahead window must be set to 1 exactly when it differs; got {realm_update}')
-            e((f'journal {command} reconciled realm policy' in calls) == (window == '0'),
+            changed = [key for key in policy_fields if current_policy[key] != wanted_policy[key]]
+            expected_update = ['update realm ' + ' '.join(f'-s {key}={wanted_policy[key]}' for key in changed)] if changed else []
+            e(realm_update == expected_update,
+              f'{label}: only drifted realm policy fields must be updated; got {realm_update}')
+            e((f'journal {command} reconciled realm policy' in calls) == bool(changed),
               f'{label}: the journal records "{command} reconciled realm policy" exactly when the policy changed; got {calls}')
             client_update = [line for line in calls if line.startswith('update client')]
             e(bool(client_update) == frontchannel and all('"frontchannelLogout": false' in line for line in client_update),
@@ -6975,6 +7004,21 @@ identity_reconcile_realm_policy "$2"
                   f'{label}: the PUT carries the FULL representation (alias, name, providerId, priority kept) with defaultAction false; got {body}')
             e((f'journal {command} reconciled required action CONFIGURE_TOTP' in calls) == totp_default,
               f'{label}: the journal records the required-action reconcile exactly when it changed; got {calls}')
+
+        # A successful kcadm update without matching readback cannot be accepted or journaled.
+        for field in policy_fields:
+            calls_file = site / 'calls'
+            calls_file.unlink(missing_ok=True)
+            current_policy = dict(wanted_policy, **{field: 0})
+            result = run_bash(script, site, 'up', env=dict(os.environ, CALLS=str(calls_file), CUR_REALM=json.dumps(
+                current_policy), CUR_CLIENT=json.dumps(ui),
+                CUR_TOTP=json.dumps({'alias': 'CONFIGURE_TOTP', 'name': 'Configure OTP', 'providerId': 'CONFIGURE_TOTP',
+                                     'enabled': True, 'defaultAction': False, 'priority': 10, 'config': {}}),
+                HOLD_REALM_UPDATE='true'))
+            calls = calls_file.read_text().splitlines() if calls_file.exists() else []
+            e(result.returncode != 0 and any(line.startswith(f'update realm -s {field}=') for line in calls)
+              and not any(line == 'journal up reconciled realm policy' for line in calls),
+              f'up with stale {field} readback must fail before journaling realm policy; got rc={result.returncode}, calls={calls}')
 
 
 FAKE_KCADM = r'''

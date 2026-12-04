@@ -3,6 +3,37 @@
 # Sourced by kraft/krate and epc/krate.
 
 OPERATION_LOCK=""
+KCADM_OWNER_PID=""
+IDENTITY_TMPDIR_OWNER_PID=""
+
+if declare -f kcadm_login >/dev/null 2>&1 && ! declare -f _orig_kcadm_login >/dev/null 2>&1; then
+  eval "_orig_$(declare -f kcadm_login)"
+  kcadm_login() {
+    local self_pid="${BASHPID:-$$}"
+    if [[ -n "${KCADM_OWNER_PID:-}" && "$KCADM_OWNER_PID" != "$self_pid" ]]; then
+      KCADM_CONFIG=""
+    fi
+    KCADM_OWNER_PID="$self_pid"
+    local rc=0
+    _orig_kcadm_login "$@" || rc=$?
+    if [[ -n "${KCADM_CONFIG:-}" ]]; then
+      KCADM_OWNER_PID="$self_pid"
+    else
+      KCADM_OWNER_PID=""
+    fi
+    return "$rc"
+  }
+fi
+
+if declare -f kcadm_logout >/dev/null 2>&1 && ! declare -f _orig_kcadm_logout >/dev/null 2>&1; then
+  eval "_orig_$(declare -f kcadm_logout)"
+  kcadm_logout() {
+    _orig_kcadm_logout
+    local rc=$?
+    KCADM_OWNER_PID=""
+    return "$rc"
+  }
+fi
 
 # Verify whether the current shell (or an ancestor in the same process tree)
 # legitimately owns $SCRIPT_DIR/auth/.operation.lock.
@@ -69,16 +100,27 @@ operation_lock() {
 
 operation_cleanup() {
   local self_pid="${BASHPID:-$$}"
-  kcadm_logout 2>/dev/null || true
-  if [[ -n "${IDENTITY_TMPDIR:-}" ]]; then
+  # Each shell cleans up its own kcadm session file and IDENTITY_TMPDIR even when
+  # an ancestor process owns .identity.lock or .operation.lock.
+  if [[ -n "${KCADM_CONFIG:-}" && "${KCADM_OWNER_PID:-$self_pid}" == "$self_pid" ]]; then
+    kcadm_logout 2>/dev/null || true
+  fi
+  if [[ -n "${IDENTITY_TMPDIR:-}" && "${IDENTITY_TMPDIR_OWNER_PID:-$self_pid}" == "$self_pid" ]]; then
     rm -rf "$IDENTITY_TMPDIR"
     IDENTITY_TMPDIR=""
+    IDENTITY_TMPDIR_OWNER_PID=""
   fi
-  # Only the top-level shell that acquired the lock removes .identity.lock and .operation.lock
+  # Only the top-level shell that acquired the lock removes .identity.lock and .operation.lock.
   if [[ -n "${OPERATION_LOCK:-}" ]]; then
     local op_pid
     op_pid="$(cat "$OPERATION_LOCK/pid" 2>/dev/null || true)"
     if [[ "$op_pid" != "$self_pid" ]]; then
+      return 0
+    fi
+  elif [[ -n "${IDENTITY_LOCK:-}" ]]; then
+    local id_pid
+    id_pid="$(cat "$IDENTITY_LOCK/pid" 2>/dev/null || true)"
+    if [[ "$id_pid" != "$self_pid" ]]; then
       return 0
     fi
   fi
@@ -115,10 +157,12 @@ identity_lock() {
     holder_pid="$(cat "$dir/pid" 2>/dev/null || true)"
     if [[ "$holder_pid" == "$$" ]] && identity_lock_live "$holder_pid" 0; then
       IDENTITY_LOCK="$dir"
+      trap identity_cleanup EXIT
       return 0
     fi
     if operation_lock_is_owner && [[ "$holder_pid" == "${KRATE_OP_LOCK_PID:-}" ]]; then
       IDENTITY_LOCK="$dir"
+      trap operation_cleanup EXIT
       return 0
     fi
   fi
@@ -150,10 +194,17 @@ identity_lock() {
 }
 
 identity_tmpdir() {
+  local self_pid="${BASHPID:-$$}" lock_pid=""
   mkdir -p "$SCRIPT_DIR/auth"
-  rm -rf "$SCRIPT_DIR"/auth/.identity-work.??????
+  if [[ -f "$SCRIPT_DIR/auth/.identity.lock/pid" ]]; then
+    lock_pid="$(cat "$SCRIPT_DIR/auth/.identity.lock/pid" 2>/dev/null || true)"
+  fi
+  if [[ -z "$lock_pid" || "$lock_pid" == "$self_pid" ]]; then
+    rm -rf "$SCRIPT_DIR"/auth/.identity-work.??????
+  fi
   IDENTITY_TMPDIR="$(mktemp -d "$SCRIPT_DIR/auth/.identity-work.XXXXXX")" || die "Cannot create a working directory under $SCRIPT_DIR/auth"
   chmod 700 "$IDENTITY_TMPDIR"
+  IDENTITY_TMPDIR_OWNER_PID="$self_pid"
   if [[ -n "${OPERATION_LOCK:-}" ]] || operation_lock_is_owner; then
     trap operation_cleanup EXIT
   else
@@ -519,11 +570,23 @@ _reconcile_config_service() {
   if [[ "$proj" == "$mon_proj" ]]; then
     local mon_cid
     mon_cid="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$svc" 2>/dev/null | head -1 || true)"
-    [[ -n "$mon_cid" ]] || return 0
     if [[ "$reason" == "auth_transition" ]]; then
-      cmd_monitor up >&2
+      local mon_running="$mon_cid"
+      if [[ -z "$mon_running" ]]; then
+        mon_running="$(docker ps -q --filter "label=com.docker.compose.project=$proj" 2>/dev/null | head -1 || true)"
+      fi
+      if [[ -n "$mon_running" && -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; then
+        python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["monitoring_was_running"]=True; json.dump(d,open(p,"w"),indent=2)' "$SCRIPT_DIR/auth/.operation-recovery/current.json" 2>/dev/null || true
+      elif [[ -z "$mon_running" && -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; then
+        if grep -Eq '"operation":[[:space:]]*"auth_transition"|"monitoring_was_running":[[:space:]]*true' "$SCRIPT_DIR/auth/.operation-recovery/current.json" 2>/dev/null; then
+          mon_running="recover"
+        fi
+      fi
+      [[ -n "$mon_running" ]] || return 0
+      "$SCRIPT_DIR/krate" monitor up >&2 || return $?
     else
-      monitor_compose up -d --pull never --no-build --no-deps "$svc" >&2
+      [[ -n "$mon_cid" ]] || return 0
+      monitor_compose up -d --pull never --no-build --no-deps "$svc" >&2 || return $?
     fi
   else
     local cl_cid
@@ -535,11 +598,16 @@ _reconcile_config_service() {
       sync_truststore_env >&2 || true
     fi
     if [[ "$reason" == "auth_transition" && ( "$svc" == "kafka-ui" || "$svc" == "proxy" ) ]]; then
-      apply_auth >&2
+      if [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" && ! -f "$SCRIPT_DIR/auth/ui/runtime.yml" ]]; then
+        # This function is called under `if !`, which disables errexit in its
+        # subshells. A fresh CLI process must own the auth call's exit status.
+        "$SCRIPT_DIR/krate" auth configure >&2 || return $?
+      fi
+      "$SCRIPT_DIR/krate" auth apply >&2 || return $?
     elif [[ "$svc" == "keycloak" || "$svc" == "keycloak-db" ]]; then
-      identity_compose up -d --pull never --no-build --no-deps "$svc" >&2
+      identity_compose up -d --pull never --no-build --no-deps "$svc" >&2 || return $?
     else
-      compose_cmd up -d --pull never --no-build --no-deps "$svc" >&2
+      compose_cmd up -d --pull never --no-build --no-deps "$svc" >&2 || return $?
     fi
   fi
 }
@@ -563,9 +631,6 @@ _execute_staged_config_work() {
         if ! _ops_py config-exec-helper "${common_args[@]}" --action stage-rotation-input --key "$arg1" --out-file "$rot_in_file"; then
           rm -f "$rot_in_file"
           return 1
-        fi
-        if [[ "$(env_value "$arg1")" == "$(tr -d '\r\n' < "$rot_in_file")" && "$arg1" == "KEYCLOAK_DB_PASSWORD" ]]; then
-          set_env_file_value "$ENV_FILE" "$arg1" "pending-recovery-placeholder-0000"
         fi
         set +e
         rot_out="$(
@@ -592,6 +657,45 @@ _execute_staged_config_work() {
           err_msg="Failed writing configuration file $arg1"
           _ops_py config-exec-helper "${common_args[@]}" --action step --step "write_${arg1}" --status failed --error "$err_msg"
           return 1
+        fi
+        ;;
+      RENDER_AUTH)
+        _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status applying >/dev/null || return 1
+        if ! _ops_py config-exec-helper "${common_args[@]}" --action render-auth; then
+          err_msg="Failed rendering authentication artifacts"
+          if [[ "$emit_json" == "true" ]]; then
+            _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status failed --error "$err_msg"
+          else
+            _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status failed --error "$err_msg" >/dev/null
+            err "$err_msg"
+          fi
+          return 1
+        fi
+        _ops_py config-exec-helper "${common_args[@]}" --action step --step render_auth --status succeeded >/dev/null || return 1
+        ;;
+      IDENTITY_UP)
+        _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status applying >/dev/null || return 1
+        local should_run_identity_up=true
+        if declare -F cluster_project >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
+          local cl_proj cl_any_running
+          cl_proj="$(cluster_project)"
+          cl_any_running="$(docker ps -q --filter "label=com.docker.compose.project=$cl_proj" 2>/dev/null | head -1 || true)"
+          [[ -n "$cl_any_running" ]] || should_run_identity_up=false
+        fi
+        if [[ "$should_run_identity_up" == "true" ]]; then
+          if ! "$SCRIPT_DIR/krate" identity up >&2; then
+            err_msg="Failed reconciling the identity stack"
+            if [[ "$emit_json" == "true" ]]; then
+              _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg"
+            else
+              _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status failed --error "$err_msg" >/dev/null
+              err "$err_msg"
+            fi
+            return 1
+          fi
+          _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status succeeded >/dev/null || return 1
+        else
+          _ops_py config-exec-helper "${common_args[@]}" --action step --step identity_up --status pending >/dev/null || return 1
         fi
         ;;
       RECONCILE)
@@ -788,6 +892,10 @@ if declare -f cmd_monitor >/dev/null 2>&1 && ! declare -f _orig_cmd_monitor >/de
   eval "_orig_$(declare -f cmd_monitor)"
 fi
 
+if declare -f cmd_identity >/dev/null 2>&1 && ! declare -f _orig_cmd_identity >/dev/null 2>&1; then
+  eval "_orig_$(declare -f cmd_identity)"
+fi
+
 cmd_auth_transition() {
   local want_json=false target="" mode="" arg
   while [[ $# -gt 0 ]]; do
@@ -979,10 +1087,24 @@ cmd_auth() {
   fi
   _orig_cmd_auth "$@"
   local rc=$?
-  if [[ $rc -eq 0 && "$sub" == "apply" ]]; then
+  if [[ $rc -eq 0 && "$sub" == "apply" ]] \
+      && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
     local -a common_args=()
     mapfile -t common_args < <(_ops_common_args)
     _ops_py config-clear-pending "${common_args[@]}" --scope cluster >/dev/null 2>&1 || true
+  fi
+  return $rc
+}
+
+cmd_identity() {
+  local sub="${1:-}"
+  _orig_cmd_identity "$@"
+  local rc=$?
+  if [[ $rc -eq 0 && "$sub" == "up" ]] \
+      && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
+    local -a common_args=()
+    mapfile -t common_args < <(_ops_common_args)
+    _ops_py config-clear-pending "${common_args[@]}" --scope identity >/dev/null 2>&1 || true
   fi
   return $rc
 }
@@ -1018,7 +1140,8 @@ cmd_monitor() {
       operation_lock "monitor-up"
       _orig_cmd_monitor "$@"
       local rc=$?
-      if [[ $rc -eq 0 ]]; then
+      if [[ $rc -eq 0 ]] \
+          && { ! operation_lock_is_owner || [[ ! -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; }; then
         local -a common_args=()
         mapfile -t common_args < <(_ops_common_args)
         _ops_py config-clear-pending "${common_args[@]}" --scope monitoring >/dev/null 2>&1 || true

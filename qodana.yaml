@@ -30,6 +30,8 @@ bootstrap: |
   if [ ! -f .qodana/code-coverage/coverage.xml ] && [ ! -f coverage.xml ]; then
     python3 -m pip install --quiet coverage || true
     python3 -m coverage run --source=scripts,sso scripts/check-offline.py || true
+    python3 -m coverage run -a --source=scripts,sso scripts/check-source-rpm.py || true
+    python3 -m coverage run -a --source=scripts,sso scripts/check-studio-operator.py || true
     python3 -m coverage xml -o coverage.xml || true
     mkdir -p .qodana/code-coverage
     cp coverage.xml .qodana/code-coverage/ || true

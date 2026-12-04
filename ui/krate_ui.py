@@ -469,11 +469,17 @@ class WorkspaceManager:
         initial_path: Optional[str] = None,
         job_supervisor: Optional["JobSupervisor"] = None,
     ):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.job_supervisor: Optional["JobSupervisor"] = job_supervisor
         self._selected_source_dir = self._resolve_workspace(initial_path)
         self._active_context: OperationContext = self._resolve_context_for_path(self._selected_source_dir)
         self.active_workspace = self._active_context.working_dir
+
+    def acquire_lock(self) -> None:
+        self._lock.acquire()
+
+    def release_lock(self) -> None:
+        self._lock.release()
 
     @staticmethod
     def _resolve_workspace(path: Optional[str]) -> str:
@@ -640,6 +646,19 @@ class WorkspaceManager:
                     return True, lock_name
         return False, None
 
+    def matches_active_context(self, context: Optional[OperationContext]) -> bool:
+        if context is None:
+            return True
+        with self._lock:
+            active = self._active_context
+            active_ws = self.active_workspace
+        return (
+            context.installation_id == active.installation_id
+            and context.source_dir == active.source_dir
+            and context.effective_dir == active.effective_dir
+            and context.working_dir == active_ws
+        )
+
     def rebind_after_install(self, context: Optional[OperationContext] = None) -> OperationContext:
         with self._lock:
             source_target = context.source_dir if (context and context.source_dir) else self._selected_source_dir
@@ -692,11 +711,6 @@ class WorkspaceManager:
         return results
 
     def switch_workspace(self, path: str) -> dict:
-        active_mut, active_id = self.has_active_mutation()
-        if active_mut:
-            raise WorkspaceSwitchConflictError(
-                f"Cannot switch workspace while a mutation operation is active ({active_id})"
-            )
         candidate = path.strip()
         abs_path = os.path.abspath(candidate)
         if not os.path.isdir(abs_path) and candidate in ("kraft", "epc"):
@@ -709,6 +723,11 @@ class WorkspaceManager:
         if not os.path.isdir(abs_path):
             raise ValueError(f"Directory does not exist: {path}")
         with self._lock:
+            active_mut, active_id = self.has_active_mutation()
+            if active_mut:
+                raise WorkspaceSwitchConflictError(
+                    f"Cannot switch workspace while a mutation operation is active ({active_id})"
+                )
             self._selected_source_dir = abs_path
             ctx = self._resolve_context_for_path(abs_path)
             self._active_context = ctx
@@ -869,6 +888,7 @@ class Job:
         self.ended_at = None
         self.logs = collections.deque(maxlen=RING_BUFFER_SIZE)
         self.ephemeral = {}  # Extracted one-time passwords or credentials
+        self.result: Optional[dict] = None  # Parsed structured JSON command result when available
         self._seq = 0
         self._lock = threading.Lock()
         self._subscribers = []  # List of queue.Queue
@@ -949,6 +969,7 @@ class Job:
             "is_mutation": self.is_mutation,
             "context": self.context.to_dict() if self.context else None,
             "ephemeral": self.consume_ephemeral() if consume_ephemeral else {},
+            "result": self.result,
             "log_lines_count": len(self.logs),
         }
 
@@ -978,16 +999,30 @@ class JobSupervisor:
         return None
 
     def register_custom_job(self, job: Job, is_mutation: bool = False) -> None:
-        if is_mutation:
-            acquired = self._mutation_lock.acquire(blocking=False)
-            if not acquired:
+        if self.workspace_mgr is not None:
+            self.workspace_mgr.acquire_lock()
+        try:
+            if is_mutation:
+                if self.workspace_mgr is not None:
+                    if job.context is not None and not self.workspace_mgr.matches_active_context(job.context):
+                        raise RuntimeError(
+                            "Active workspace changed while preparing operation. Reload the active workspace and retry."
+                        )
+                    has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
+                    if has_mut:
+                        raise RuntimeError(f"Another mutation operation is active ({lock_holder}). Wait for it to finish.")
+                acquired = self._mutation_lock.acquire(blocking=False)
+                if not acquired:
+                    with self._jobs_lock:
+                        active_id = self._active_mutation_job_id
+                    raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
                 with self._jobs_lock:
-                    active_id = self._active_mutation_job_id
-                raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
+                    self._active_mutation_job_id = job.id
             with self._jobs_lock:
-                self._active_mutation_job_id = job.id
-        with self._jobs_lock:
-            self._jobs[job.id] = job
+                self._jobs[job.id] = job
+        finally:
+            if self.workspace_mgr is not None:
+                self.workspace_mgr.release_lock()
 
     def release_mutation_job(self, job_id: str) -> None:
         with self._jobs_lock:
@@ -997,6 +1032,26 @@ class JobSupervisor:
             self._mutation_lock.release()
         except RuntimeError:
             pass
+
+    def acquire_sync_mutation(self, label: str = "config") -> Tuple[bool, str]:
+        if self.workspace_mgr is not None:
+            self.workspace_mgr.acquire_lock()
+        try:
+            if self.workspace_mgr is not None:
+                has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
+                if has_mut:
+                    return False, (lock_holder or "active")
+            acquired = self._mutation_lock.acquire(blocking=False)
+            if not acquired:
+                holder = self.get_active_mutation_job_id() or "active"
+                return False, holder
+            slot_id = f"sync-{label}-{uuid.uuid4().hex[:8]}"
+            with self._jobs_lock:
+                self._active_mutation_job_id = slot_id
+            return True, slot_id
+        finally:
+            if self.workspace_mgr is not None:
+                self.workspace_mgr.release_lock()
 
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._jobs_lock:
@@ -1021,26 +1076,36 @@ class JobSupervisor:
         use_sg_docker: bool = False,
         context: Optional[OperationContext] = None,
     ) -> Job:
-        if context is None and self.workspace_mgr is not None:
-            context = self.workspace_mgr.get_context(cwd if cwd and os.path.isdir(cwd) else None)
         job_id = str(uuid.uuid4())
-        job = Job(job_id, action, is_mutation=is_mutation, context=context)
-
-        if is_mutation:
-            if self.workspace_mgr is not None:
-                has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
-                if has_mut:
-                    raise RuntimeError(f"Another mutation operation is active ({lock_holder}). Wait for it to finish.")
-            acquired = self._mutation_lock.acquire(blocking=False)
-            if not acquired:
+        if self.workspace_mgr is not None:
+            self.workspace_mgr.acquire_lock()
+        try:
+            if is_mutation:
+                if self.workspace_mgr is not None:
+                    if context is not None and not self.workspace_mgr.matches_active_context(context):
+                        raise RuntimeError(
+                            "Active workspace changed while preparing operation. Reload the active workspace and retry."
+                        )
+                    has_mut, lock_holder = self.workspace_mgr.has_active_mutation()
+                    if has_mut:
+                        raise RuntimeError(f"Another mutation operation is active ({lock_holder}). Wait for it to finish.")
+                acquired = self._mutation_lock.acquire(blocking=False)
+                if not acquired:
+                    with self._jobs_lock:
+                        active_id = self._active_mutation_job_id
+                    raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
                 with self._jobs_lock:
-                    active_id = self._active_mutation_job_id
-                raise RuntimeError(f"Another mutation job is currently in progress: {active_id}")
-            with self._jobs_lock:
-                self._active_mutation_job_id = job_id
+                    self._active_mutation_job_id = job_id
 
-        with self._jobs_lock:
-            self._jobs[job_id] = job
+            if context is None and self.workspace_mgr is not None:
+                context = self.workspace_mgr.get_context(cwd if cwd and os.path.isdir(cwd) else None)
+            job = Job(job_id, action, is_mutation=is_mutation, context=context)
+
+            with self._jobs_lock:
+                self._jobs[job_id] = job
+        finally:
+            if self.workspace_mgr is not None:
+                self.workspace_mgr.release_lock()
 
         bound_cwd = cwd or (context.working_dir if context else os.getcwd())
         thread = threading.Thread(
@@ -1134,9 +1199,21 @@ class JobSupervisor:
                 # State machine for ephemeral one-time password extraction & log scrubbing
                 password_prompt_pending = False
                 pending_user = None
+                capture_structured_stdout = (
+                    job.action not in ("logs", "service_logs", "monitor_logs")
+                    and (
+                        (any(str(arg) == "--json" for arg in cmd) and not any(str(arg) in ("-f", "--follow") for arg in cmd))
+                        if isinstance(cmd, (list, tuple))
+                        else ("--json" in str(cmd) and " -f" not in str(cmd) and "--follow" not in str(cmd))
+                    )
+                )
+                stdout_raw_lines: List[str] = []
+                stdout_captured_bytes = 0
+                stdout_capture_overflow = False
+                max_structured_stdout_bytes = 256 * 1024
 
                 def stream_reader(pipe, stream_name):
-                    nonlocal password_prompt_pending, pending_user
+                    nonlocal password_prompt_pending, pending_user, stdout_captured_bytes, stdout_capture_overflow
                     for raw_line in iter(pipe.readline, ""):
                         line = raw_line.rstrip("\r\n")
 
@@ -1178,6 +1255,14 @@ class JobSupervisor:
                             )
                             continue
 
+                        if stream_name == "stdout" and capture_structured_stdout and not stdout_capture_overflow:
+                            line_bytes = len(line.encode("utf-8", errors="replace")) + 1
+                            if stdout_captured_bytes + line_bytes <= max_structured_stdout_bytes:
+                                stdout_raw_lines.append(line)
+                                stdout_captured_bytes += line_bytes
+                            else:
+                                stdout_raw_lines.clear()
+                                stdout_capture_overflow = True
                         job.add_log(stream_name, line)
                     pipe.close()
 
@@ -1189,6 +1274,16 @@ class JobSupervisor:
                 t_out.join()
                 t_err.join()
                 rc = proc.wait()
+
+                if capture_structured_stdout and not stdout_capture_overflow and stdout_raw_lines:
+                    joined_stdout = "\n".join(stdout_raw_lines).strip()
+                    if joined_stdout.startswith("{") and joined_stdout.endswith("}"):
+                        try:
+                            parsed_stdout = json.loads(joined_stdout)
+                            if isinstance(parsed_stdout, dict):
+                                job.result = parsed_stdout
+                        except Exception:
+                            pass
 
                 if rc == 0 and self.workspace_mgr is not None and (
                     job.action == "install"
@@ -1841,12 +1936,38 @@ class StructuredDataCollector:
         cert_file = os.path.join(ws_path, "certs", "server.crt")
         key_file = os.path.join(ws_path, "certs", "server.key")
         if os.path.isfile(cert_file) and os.path.isfile(key_file):
-            checks.append({
-                "name": "TLS Certificate",
-                "status": "ok",
-                "message": "certs/server.crt and server.key present",
-                "fix_action": None,
-            })
+            cert_valid = True
+            cert_msg = "certs/server.crt and server.key present"
+            if shutil.which("openssl"):
+                try:
+                    chk = subprocess.run(
+                        ["openssl", "x509", "-checkend", "0", "-noout", "-in", cert_file],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    if chk.returncode != 0:
+                        cert_valid = False
+                        cert_msg = "certs/server.crt is expired or invalid"
+                except (OSError, subprocess.TimeoutExpired):
+                    cert_valid = False
+                    cert_msg = "certs/server.crt could not be validated with openssl"
+            if cert_valid:
+                checks.append({
+                    "name": "TLS Certificate",
+                    "status": "ok",
+                    "message": cert_msg,
+                    "fix_action": None,
+                })
+            else:
+                checks.append({
+                    "name": "TLS Certificate",
+                    "status": "error",
+                    "message": cert_msg,
+                    "fix_action": "gen-cert",
+                })
+                problems += 1
         else:
             checks.append({
                 "name": "TLS Certificate",
@@ -1872,6 +1993,9 @@ class StructuredDataCollector:
                 "message": ".env file missing (will be generated on start/install)",
                 "fix_action": "init-env",
             })
+
+        # Check Offline Images inventory against images.lock.tsv or pinned *_IMAGE entries
+        checks.append(self._check_offline_images_doctor(ctx, ws_path, direct_ok, sg_needed))
 
         # Check Package Installation status when running from an extracted bundle
         if ctx.runtime_kind in ("package_uninstalled", "installed"):
@@ -1953,6 +2077,122 @@ class StructuredDataCollector:
             "runtime_kind": ctx.runtime_kind,
         }
 
+    @staticmethod
+    def _check_offline_images_doctor(
+        ctx: OperationContext,
+        ws_path: str,
+        direct_ok: bool,
+        sg_needed: bool,
+    ) -> dict:
+        search_dirs = []
+        for candidate in (ws_path, ctx.effective_dir, ctx.source_dir):
+            if candidate and os.path.isdir(candidate) and candidate not in search_dirs:
+                search_dirs.append(candidate)
+
+        bundle_tars: List[str] = []
+        for base in search_dirs:
+            img_dir = os.path.join(base, "images")
+            if os.path.isdir(img_dir):
+                try:
+                    tars = [f for f in os.listdir(img_dir) if f.endswith(".tar")]
+                    if tars:
+                        bundle_tars = tars
+                        break
+                except OSError:
+                    pass
+
+        expected_pairs: List[Tuple[str, str]] = []
+        for base in search_dirs:
+            lock_path = os.path.join(base, "images.lock.tsv")
+            if os.path.isfile(lock_path):
+                try:
+                    with open(lock_path, "r", encoding="utf-8", errors="replace") as f:
+                        header = None
+                        for raw_line in f:
+                            line = raw_line.rstrip("\r\n")
+                            if not line.strip():
+                                continue
+                            cols = line.split("\t")
+                            if header is None:
+                                header = cols
+                                continue
+                            row = dict(zip(header, cols))
+                            ref = (row.get("runtime_reference") or row.get("source_reference") or "").strip()
+                            img_id = (row.get("image_id") or "").strip()
+                            if ref:
+                                expected_pairs.append((ref, img_id))
+                    if expected_pairs:
+                        break
+                except OSError:
+                    pass
+
+        if not expected_pairs:
+            for base in search_dirs:
+                for env_name in (".env", ".env.template"):
+                    env_candidate = os.path.join(base, env_name)
+                    if os.path.isfile(env_candidate):
+                        try:
+                            with open(env_candidate, "r", encoding="utf-8", errors="replace") as f:
+                                for raw_line in f:
+                                    line = raw_line.strip()
+                                    if not line or line.startswith("#") or "=" not in line:
+                                        continue
+                                    k, v = line.split("=", 1)
+                                    k = k.strip()
+                                    v = v.strip().strip("'\"")
+                                    if re.fullmatch(r"[A-Z0-9_]+_IMAGE", k) and v:
+                                        expected_pairs.append((v, ""))
+                        except OSError:
+                            pass
+                    if expected_pairs:
+                        break
+                if expected_pairs:
+                    break
+
+        if expected_pairs and (direct_ok or sg_needed):
+            refs = [ref for ref, _ in expected_pairs]
+            inspect_cmd = ["docker", "image", "inspect", "--format", "{{.Id}}", *refs]
+            if not direct_ok and sg_needed:
+                inspect_cmd = ["sg", "docker", "-c", shlex.join(inspect_cmd)]
+            try:
+                res = subprocess.run(inspect_cmd, capture_output=True, text=True, timeout=8, check=False)
+                actual_ids = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+                if res.returncode == 0 and len(actual_ids) == len(expected_pairs):
+                    id_mismatch = any(
+                        expected_id and actual_id != expected_id
+                        for (_, expected_id), actual_id in zip(expected_pairs, actual_ids)
+                    )
+                    if not id_mismatch:
+                        return {
+                            "name": "Offline Images",
+                            "status": "ok",
+                            "message": f"All {len(expected_pairs)} pinned image(s) verified in Docker",
+                            "fix_action": None,
+                        }
+                return {
+                    "name": "Offline Images",
+                    "status": "warn",
+                    "message": f"One or more of {len(expected_pairs)} pinned image(s) not loaded in Docker",
+                    "fix_action": "load-images" if bundle_tars else None,
+                }
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        if bundle_tars:
+            return {
+                "name": "Offline Images",
+                "status": "warn",
+                "message": f"{len(bundle_tars)} offline image archive(s) staged in images/",
+                "fix_action": "load-images",
+            }
+
+        return {
+            "name": "Offline Images",
+            "status": "info",
+            "message": "No offline image lock or archives in workspace",
+            "fix_action": None,
+        }
+
     def _resolve_config_file_path(
         self,
         target: str = ".env",
@@ -2030,11 +2270,18 @@ class StructuredDataCollector:
             except Exception:
                 return ""
 
+        env_values = parse_env(env_source)
+        idp_plan = (
+            _krate_ops.extract_installed_idp_site(ctx.effective_dir, env_values)
+            if _krate_ops is not None and hasattr(_krate_ops, "extract_installed_idp_site")
+            else {}
+        )
         return {
-            "env": parse_env(env_source),
+            "env": env_values,
             "monitoring_env": parse_env(mon_source),
             "raw_env": read_raw(env_source),
             "raw_monitoring_env": read_raw(mon_source),
+            "idp_plan": idp_plan or None,
             "config_revision": ctx.config_revision,
             "effective_dir": ctx.effective_dir,
             "runtime_kind": ctx.runtime_kind,
@@ -2069,6 +2316,9 @@ class StructuredDataCollector:
         if subcommand in ("plan", "apply", "draft"):
             cmd.append("--stdin")
         cmd.append("--json")
+        direct_ok, sg_needed = check_docker_socket_permission()
+        if not direct_ok and sg_needed:
+            cmd = ["sg", "docker", "-c", shlex.join(cmd)]
         stdin_str = json.dumps(payload or {}) if subcommand in ("plan", "apply", "draft") else None
         try:
             res = subprocess.run(
@@ -2234,6 +2484,29 @@ class StructuredDataCollector:
             result["error"] = "Kafka security status is incomplete or failed; inspect the CLI output and broker logs."
         return result
 
+    def run_kafka_client_cli(
+        self,
+        subcommand: str,
+        args: List[str],
+        context: Optional[OperationContext] = None,
+        timeout: int = 40,
+    ) -> subprocess.CompletedProcess:
+        """Execute `krate kafka client <subcommand> ...`, wrapping with `sg docker` when required."""
+        ctx = context or self.ws_mgr.get_context()
+        krate_bin, ws_path = ctx.cli_for_action("kafka")
+        cmd = [krate_bin, "kafka", "client", subcommand, *args]
+        direct_ok, sg_needed = check_docker_socket_permission()
+        if not direct_ok and sg_needed:
+            cmd = ["sg", "docker", "-c", shlex.join(cmd)]
+        return subprocess.run(
+            cmd,
+            cwd=ws_path,
+            env=ctx.subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
     def get_kafka_client_status(self, client_id: str, context: Optional[OperationContext] = None) -> dict:
         """Read only the public lifecycle fields from a private managed client state."""
         ctx = context or self.ws_mgr.get_context()
@@ -2246,13 +2519,8 @@ class StructuredDataCollector:
         except ValueError:
             return {"available": False, "managed_state_path": state_path,
                     "error": "Managed client state is unavailable or unsafe. Inspect the managed location and permissions."}
-        krate_bin, ws_path = ctx.cli_for_action("kafka")
         try:
-            res = subprocess.run(
-                [krate_bin, "kafka", "client", "status", "--state", state_path],
-                cwd=ws_path, env=ctx.subprocess_env(), capture_output=True,
-                text=True, timeout=40,
-            )
+            res = self.run_kafka_client_cli("status", ["--state", state_path], context=ctx, timeout=40)
             if res.returncode != 0:
                 raise ValueError("Client status command failed")
             payload = json.loads(res.stdout)
@@ -2355,17 +2623,13 @@ class StructuredDataCollector:
         expected_prefix = "epc-broker-" if variant == "epc" else "krate-broker-"
 
         direct_ok, sg_needed = check_docker_socket_permission()
-        docker_prefix = ["sg", "docker", "-c"] if sg_needed else []
+        use_sg = not direct_ok and sg_needed
         fmt = "{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}"
 
         broker_container = None
         try:
-            cmd = (
-                docker_prefix
-                + ["docker", "ps", "--filter", "name=broker", "--format", fmt]
-                if not docker_prefix
-                else ["sg", "docker", "-c", f"docker ps --filter name=broker --format '{fmt}'"]
-            )
+            ps_args = ["docker", "ps", "--filter", "name=broker", "--format", fmt]
+            cmd = ["sg", "docker", "-c", shlex.join(ps_args)] if use_sg else ps_args
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             if res.returncode == 0:
                 lines = [ln.strip() for ln in res.stdout.strip().split("\n") if ln.strip()]
@@ -2390,6 +2654,10 @@ class StructuredDataCollector:
             exec_args = [
                 "docker",
                 "exec",
+                "-e",
+                "KAFKA_LOG4J_OPTS=",
+                "-e",
+                "JAVA_TOOL_OPTIONS=",
                 broker_container,
                 "/opt/kafka/bin/kafka-consumer-groups.sh",
                 "--bootstrap-server",
@@ -2399,8 +2667,8 @@ class StructuredDataCollector:
             ]
             if cfg.get("env", {}).get("KAFKA_AUTH_MODE") == "oauth_ssl":
                 exec_args.extend(["--command-config", "/mnt/shared/config/admin.properties"])
-            if docker_prefix:
-                cmd = ["sg", "docker", "-c", " ".join(f"'{a}'" for a in exec_args)]
+            if use_sg:
+                cmd = ["sg", "docker", "-c", shlex.join(exec_args)]
             else:
                 cmd = exec_args
 
@@ -2716,6 +2984,51 @@ def run_gates_verification(
 
 
 # --- Zero-CLI Remote SSH Bootstrapper ---
+def validate_ssh_host(value: Any) -> str:
+    """Validate SSH host or IP literal; reject empty, leading '-', whitespace, or unsafe characters."""
+    if not isinstance(value, str):
+        raise ValueError("SSH host must be a non-empty string")
+    host = value.strip()
+    if (
+        not host
+        or len(host) > 253
+        or host.startswith("-")
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in host)
+        or not re.fullmatch(r"[A-Za-z0-9._:-]+", host)
+    ):
+        raise ValueError("Invalid or unsafe SSH host name")
+    return host
+
+
+def validate_ssh_user(value: Any) -> str:
+    """Validate SSH username; reject empty, leading '-', whitespace, or unsafe characters."""
+    if not isinstance(value, str):
+        raise ValueError("SSH user must be a non-empty string")
+    user = value.strip()
+    if (
+        not user
+        or len(user) > 64
+        or user.startswith("-")
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in user)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", user)
+    ):
+        raise ValueError("Invalid or unsafe SSH username")
+    return user
+
+
+def validate_ssh_port(value: Any) -> int:
+    """Validate SSH TCP port number (1..65535)."""
+    if isinstance(value, bool):
+        raise ValueError("Invalid SSH port")
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid SSH port") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("SSH port must be between 1 and 65535")
+    return port
+
+
 class RemoteSSHBootstrapper:
     def __init__(self) -> None:
         pass
@@ -2725,9 +3038,11 @@ class RemoteSSHBootstrapper:
         """
         Retrieves SSH host key and calculates fingerprint (TOFU - Trust On First Use).
         """
+        valid_host = validate_ssh_host(host)
+        valid_port = validate_ssh_port(port)
         try:
             res = subprocess.run(
-                ["ssh-keyscan", "-p", str(port), host],
+                ["ssh-keyscan", "-p", str(valid_port), "--", valid_host],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -2737,7 +3052,7 @@ class RemoteSSHBootstrapper:
             if not keys:
                 return {
                     "ok": False,
-                    "error": f"No host keys found for {host}:{port}. Is SSH running and reachable?",
+                    "error": f"No host keys found for {valid_host}:{valid_port}. Is SSH running and reachable?",
                 }
 
             best_key = keys[0]
@@ -2757,8 +3072,8 @@ class RemoteSSHBootstrapper:
 
             return {
                 "ok": True,
-                "host": host,
-                "port": port,
+                "host": valid_host,
+                "port": valid_port,
                 "key_type": key_type,
                 "fingerprint": fingerprint,
                 "raw_key": best_key,
@@ -2781,11 +3096,14 @@ class RemoteSSHBootstrapper:
         """
         Connects via SSH using OpenSSH askpass helper and verified TOFU host key.
         """
+        valid_host = validate_ssh_host(host)
+        valid_user = validate_ssh_user(user)
+        valid_port = validate_ssh_port(port)
         if not fingerprint_confirmed:
             raise ValueError("Host key fingerprint must be verified and confirmed (TOFU policy).")
 
         job_id = str(uuid.uuid4())
-        job = Job(job_id, f"remote-ssh-{host}", is_mutation=False)
+        job = Job(job_id, f"remote-ssh-{valid_host}", is_mutation=False)
         supervisor.register_custom_job(job, is_mutation=False)
 
         def worker():
@@ -2811,7 +3129,7 @@ class RemoteSSHBootstrapper:
                 ssh_args = [
                     "ssh",
                     "-p",
-                    str(port),
+                    str(valid_port),
                     "-o",
                     f"UserKnownHostsFile={known_hosts_file}",
                     "-o",
@@ -2829,9 +3147,9 @@ class RemoteSSHBootstrapper:
                     os.chmod(key_file, 0o600)
                     ssh_args.extend(["-i", key_file])
 
-                ssh_args.extend([f"{user}@{host}", command])
+                ssh_args.extend(["--", f"{valid_user}@{valid_host}", command])
 
-                job.add_log("stdout", f"==> Connecting to {user}@{host}:{port} via SSH...")
+                job.add_log("stdout", f"==> Connecting to {valid_user}@{valid_host}:{valid_port} via SSH...")
 
                 proc = subprocess.Popen(
                     ssh_args,
@@ -3256,7 +3574,6 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         ):
             try:
                 body = self._read_json_body()
-                op_ctx = self.workspace_mgr.get_context()
                 if path.endswith("/plan"):
                     sub_op = "plan"
                 elif path.endswith("/draft"):
@@ -3270,66 +3587,120 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(400, {"error": f"Unsupported configuration operation: {sub_op}"})
                     return
 
-                if sub_op == "recover":
-                    rc, out = self.data_collector.run_config_operation("recover", context=op_ctx)
-                    status_code = 200 if rc == 0 else 409
-                    self._send_json(status_code, out)
-                    return
+                sync_slot_id: Optional[str] = None
+                if sub_op in ("apply", "draft", "recover"):
+                    acquired_slot, slot_or_holder = self.job_supervisor.acquire_sync_mutation(f"config-{sub_op}")
+                    if not acquired_slot:
+                        self._send_json(
+                            409,
+                            {
+                                "error": f"Another mutation operation is active ({slot_or_holder}). Wait for it to finish.",
+                                "status": "conflict",
+                            },
+                        )
+                        return
+                    sync_slot_id = slot_or_holder
 
-                target = body.get("target", ".env")
-                if target not in (".env", "monitoring/.env"):
-                    self._send_json(400, {"error": f"Unsupported configuration target: {target}"})
-                    return
+                try:
+                    op_ctx = self.workspace_mgr.get_context()
+                    if sub_op == "recover":
+                        rc, out = self.data_collector.run_config_operation("recover", context=op_ctx, timeout=900)
+                        status_code = 200 if rc == 0 else 409
+                        self._send_json(status_code, out)
+                        return
 
-                req_payload: Dict[str, Any] = {
-                    "target": target,
-                    "expected_revision": body.get("expected_revision"),
-                    "action": body.get("action", "save"),
-                }
-                if req_payload["action"] == "discard" and sub_op == "draft":
-                    rc, out = self.data_collector.run_config_operation("draft", req_payload, context=op_ctx)
-                    self._send_json(200 if rc == 0 else 400, out)
-                    return
+                    target = body.get("target", ".env")
+                    if target not in (".env", "monitoring/.env"):
+                        self._send_json(400, {"error": f"Unsupported configuration target: {target}"})
+                        return
 
-                if "raw" in body and body.get("raw") is not None:
-                    req_payload["mode"] = "raw"
-                    req_payload["raw"] = str(body.get("raw"))
-                elif isinstance(body.get("entries"), dict):
-                    req_payload["mode"] = "entries"
-                    req_payload["entries"] = body["entries"]
-                elif body.get("key"):
-                    req_payload["mode"] = "entries"
-                    req_payload["entries"] = {str(body["key"]): "" if body.get("value") is None else str(body["value"])}
-                else:
-                    self._send_json(400, {"error": "Missing 'key', 'entries', or 'raw' parameter"})
-                    return
+                    req_payload: Dict[str, Any] = {
+                        "target": target,
+                        "expected_revision": body.get("expected_revision"),
+                        "action": body.get("action", "save"),
+                    }
+                    if req_payload["action"] == "discard" and sub_op == "draft":
+                        rc, out = self.data_collector.run_config_operation("draft", req_payload, context=op_ctx)
+                        self._send_json(200 if rc == 0 else 400, out)
+                        return
 
-                rc, out = self.data_collector.run_config_operation(sub_op, req_payload, context=op_ctx)
-                if rc == 0:
-                    out.setdefault("status", "ok")
-                    out.setdefault("target", target)
-                    self._send_json(200, out)
-                else:
-                    err_code = out.get("error_code")
-                    st = out.get("state")
-                    http_code = 409 if (err_code in ("stale_revision", "recovery_required") or st == "recovery_required") else 400
-                    self._send_json(http_code, out)
+                    if "raw" in body and body.get("raw") is not None:
+                        req_payload["mode"] = "raw"
+                        req_payload["raw"] = str(body.get("raw"))
+                    elif isinstance(body.get("entries"), dict):
+                        req_payload["mode"] = "entries"
+                        req_payload["entries"] = body["entries"]
+                    elif body.get("key"):
+                        req_payload["mode"] = "entries"
+                        req_payload["entries"] = {str(body["key"]): "" if body.get("value") is None else str(body["value"])}
+                    else:
+                        self._send_json(400, {"error": "Missing 'key', 'entries', or 'raw' parameter"})
+                        return
+
+                    rc, out = self.data_collector.run_config_operation(sub_op, req_payload, context=op_ctx)
+                    if rc == 0:
+                        out.setdefault("status", "ok")
+                        out.setdefault("target", target)
+                        self._send_json(200, out)
+                    else:
+                        err_code = out.get("error_code")
+                        st = out.get("state")
+                        http_code = 409 if (err_code in ("stale_revision", "recovery_required") or st == "recovery_required") else 400
+                        self._send_json(http_code, out)
+                finally:
+                    if sync_slot_id:
+                        self.job_supervisor.release_mutation_job(sync_slot_id)
             except Exception as ex:
                 self._send_json(400, {"error": str(ex)})
             return
 
         # 5b. Presets Apply: /api/v1/presets/apply
         if path == "/api/v1/presets/apply":
+            sync_slot_id: Optional[str] = None
             try:
                 body = self._read_json_body() or {}
+                acquired_slot, slot_or_holder = self.job_supervisor.acquire_sync_mutation("presets-apply")
+                if not acquired_slot:
+                    self._send_json(
+                        409,
+                        {
+                            "error": f"Another mutation operation is active ({slot_or_holder}). Wait for it to finish.",
+                            "status": "conflict",
+                        },
+                    )
+                    return
+                sync_slot_id = slot_or_holder
+
                 preset_id = body.get("preset_id", "standalone")
                 expected_rev = body.get("expected_revision")
                 raw_overrides = body.get("overrides")
                 overrides: Dict[str, Any] = raw_overrides if isinstance(raw_overrides, dict) else {}
                 op_ctx = self.workspace_mgr.get_context()
+                expected_rev = expected_rev or op_ctx.config_revision
+                existing_env = self.data_collector.get_config(context=op_ctx).get("env", {})
+                if not isinstance(existing_env, dict):
+                    existing_env = {}
+
+                def existing_or_new(env_key: str, requested: Any = None) -> str:
+                    if isinstance(requested, str) and requested:
+                        return requested
+                    current = existing_env.get(env_key)
+                    if isinstance(current, str) and current and current != "REPLACE_ME":
+                        return current
+                    return secrets.token_urlsafe(24)
 
                 host_info = self.data_collector.get_host_info(context=op_ctx)
                 detected_fqdn = host_info.get("fqdn") or host_info.get("primary_ip") or "localhost"
+                fqdn_val = str(overrides.get("fqdn") or existing_env.get("KAFKA_UI_FQDN") or detected_fqdn).strip() or "localhost"
+                https_port = str(overrides.get("KAFKA_UI_HTTPS_PORT") or overrides.get("https_port") or "").strip()
+                http_port = str(overrides.get("KAFKA_UI_HTTP_PORT") or overrides.get("http_port") or "").strip()
+                effective_https_port = https_port or str(existing_env.get("KAFKA_UI_HTTPS_PORT") or "").strip()
+                public_authority = (
+                    f"{fqdn_val}:{effective_https_port}"
+                    if effective_https_port and effective_https_port != "443"
+                    else fqdn_val
+                )
+                public_url = f"https://{public_authority}/identity"
 
                 # Define standard preset maps
                 entries = {}
@@ -3337,53 +3708,86 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     entries = {
                         "KAFKA_UI_AUTH_CONFIG": "local.yml",
                         "KEYCLOAK_ENABLED": "false",
+                        "IDP_WATCH_ENABLED": "false",
                         "KAFKA_UI_USER": overrides.get("kafka_ui_user", "admin"),
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(16),
-                        "KAFKA_UI_FQDN": overrides.get("fqdn") or detected_fqdn,
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
+                        "KAFKA_UI_FQDN": fqdn_val,
                     }
                 elif preset_id in ("keycloak_local", "keycloak-local"):
-                    fqdn_val = overrides.get("fqdn") or detected_fqdn
                     entries = {
                         "KAFKA_UI_AUTH_CONFIG": "runtime.yml",
                         "KEYCLOAK_ENABLED": "true",
-                        "KEYCLOAK_PUBLIC_URL": f"https://{fqdn_val}/identity",
+                        "IDP_WATCH_ENABLED": "false",
+                        "KEYCLOAK_PUBLIC_URL": public_url,
                         "KAFKA_UI_FQDN": fqdn_val,
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(16),
-                        "KEYCLOAK_ADMIN_PASSWORD": overrides.get("keycloak_admin_password") or secrets.token_urlsafe(16),
-                        "KEYCLOAK_DB_PASSWORD": overrides.get("keycloak_db_password") or secrets.token_urlsafe(16),
-                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_CLI_CLIENT_SECRET": secrets.token_urlsafe(24),
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
+                        "KEYCLOAK_ADMIN_PASSWORD": existing_or_new("KEYCLOAK_ADMIN_PASSWORD", overrides.get("keycloak_admin_password")),
+                        "KEYCLOAK_DB_PASSWORD": existing_or_new("KEYCLOAK_DB_PASSWORD", overrides.get("keycloak_db_password")),
+                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": existing_or_new("KEYCLOAK_KAFBAT_CLIENT_SECRET"),
+                        "KEYCLOAK_CLI_CLIENT_SECRET": existing_or_new("KEYCLOAK_CLI_CLIENT_SECRET"),
+                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": existing_or_new("KEYCLOAK_IDP_WATCH_CLIENT_SECRET", overrides.get("keycloak_idp_watch_client_secret")),
                     }
                 elif preset_id in ("ping_federate", "ping-federate"):
-                    fqdn_val = overrides.get("fqdn") or detected_fqdn
                     entries = {
                         "KAFKA_UI_AUTH_CONFIG": "runtime.yml",
                         "KEYCLOAK_ENABLED": "true",
-                        "KEYCLOAK_PUBLIC_URL": f"https://{fqdn_val}/identity",
+                        "KEYCLOAK_PUBLIC_URL": public_url,
                         "KAFKA_UI_FQDN": fqdn_val,
                         "IDP_WATCH_ENABLED": "true",
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(16),
-                        "KEYCLOAK_ADMIN_PASSWORD": overrides.get("keycloak_admin_password") or secrets.token_urlsafe(16),
-                        "KEYCLOAK_DB_PASSWORD": overrides.get("keycloak_db_password") or secrets.token_urlsafe(16),
-                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": secrets.token_urlsafe(24),
-                        "KEYCLOAK_CLI_CLIENT_SECRET": secrets.token_urlsafe(24),
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
+                        "KEYCLOAK_ADMIN_PASSWORD": existing_or_new("KEYCLOAK_ADMIN_PASSWORD", overrides.get("keycloak_admin_password")),
+                        "KEYCLOAK_DB_PASSWORD": existing_or_new("KEYCLOAK_DB_PASSWORD", overrides.get("keycloak_db_password")),
+                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": existing_or_new("KEYCLOAK_KAFBAT_CLIENT_SECRET"),
+                        "KEYCLOAK_CLI_CLIENT_SECRET": existing_or_new("KEYCLOAK_CLI_CLIENT_SECRET"),
+                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": existing_or_new("KEYCLOAK_IDP_WATCH_CLIENT_SECRET", overrides.get("keycloak_idp_watch_client_secret")),
                     }
                     if overrides.get("ping_client_secret"):
                         entries["PING_KEYCLOAK_CLIENT_SECRET"] = overrides["ping_client_secret"]
                 elif preset_id in ("epc_production", "epc"):
-                    fqdn_val = overrides.get("fqdn") or detected_fqdn
                     entries = {
                         "KAFKA_DATA_DIR": overrides.get("data_dir", "/data"),
                         "KAFKA_LOG_RETENTION_HOURS": "168",
                         "KAFKA_AUTO_CREATE_TOPICS_ENABLE": "false",
+                        "KAFKA_UI_AUTH_CONFIG": "runtime.yml",
+                        "KEYCLOAK_ENABLED": "true",
+                        "KEYCLOAK_PUBLIC_URL": public_url,
                         "KAFKA_UI_FQDN": fqdn_val,
-                        "KAFKA_UI_PASSWORD": overrides.get("kafka_ui_password") or secrets.token_urlsafe(16),
+                        "KAFKA_UI_PASSWORD": existing_or_new("KAFKA_UI_PASSWORD", overrides.get("kafka_ui_password")),
+                        "KEYCLOAK_ADMIN_PASSWORD": existing_or_new("KEYCLOAK_ADMIN_PASSWORD", overrides.get("keycloak_admin_password")),
+                        "KEYCLOAK_DB_PASSWORD": existing_or_new("KEYCLOAK_DB_PASSWORD", overrides.get("keycloak_db_password")),
+                        "KEYCLOAK_KAFBAT_CLIENT_SECRET": existing_or_new("KEYCLOAK_KAFBAT_CLIENT_SECRET"),
+                        "KEYCLOAK_CLI_CLIENT_SECRET": existing_or_new("KEYCLOAK_CLI_CLIENT_SECRET"),
+                        "KEYCLOAK_IDP_WATCH_CLIENT_SECRET": existing_or_new("KEYCLOAK_IDP_WATCH_CLIENT_SECRET", overrides.get("keycloak_idp_watch_client_secret")),
                     }
+                    if overrides.get("data_fs_uuid"):
+                        entries["KAFKA_DATA_FS_UUID"] = str(overrides["data_fs_uuid"]).strip()
 
-                # Apply any direct overrides provided
+                if https_port:
+                    entries["KAFKA_UI_HTTPS_PORT"] = https_port
+                if http_port:
+                    entries["KAFKA_UI_HTTP_PORT"] = http_port
+
+                # Presets accept only the fields exposed by this wizard. Other
+                # configuration changes go through the configuration editor.
+                allowed_direct_overrides = {
+                    "KAFKA_UI_HTTPS_PORT", "KAFKA_UI_HTTP_PORT",
+                    "KEYCLOAK_ADMIN_GROUP", "KEYCLOAK_VIEWER_GROUP",
+                }
                 for k, v in overrides.items():
                     if k.isupper() and isinstance(v, str):
+                        if k not in allowed_direct_overrides:
+                            self._send_json(400, {"state": "failed", "error": f"Unsupported preset override: {k}"})
+                            return
                         entries[k] = v
+
+                # The CLI owns artifact rendering, publication, and forward recovery
+                # under the same filesystem lock as the .env update.
+                preset_err, auth_preset = self._build_preset_auth_request(
+                    preset_id, entries, overrides, op_ctx
+                )
+                if preset_err:
+                    self._send_json(400, {"state": "failed", "error": preset_err})
+                    return
 
                 req_payload = {
                     "target": ".env",
@@ -3391,12 +3795,21 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     "action": "save",
                     "mode": "entries",
                     "entries": entries,
+                    "auth_preset": auth_preset,
                 }
-                rc, out = self.data_collector.run_config_operation("apply", req_payload, context=op_ctx)
-                status_code = 200 if rc == 0 else (409 if out.get("error_code") == "stale_revision" else 400)
-                self._send_json(status_code, out)
+                rc, out = self.data_collector.run_config_operation("apply", req_payload, context=op_ctx, timeout=900)
+                if rc != 0:
+                    status_code = 409 if (out.get("error_code") in ("stale_revision", "recovery_required")
+                                          or out.get("state") == "recovery_required") else 400
+                    self._send_json(status_code, out)
+                    return
+
+                self._send_json(200, out)
             except Exception as ex:
                 self._send_json(400, {"error": str(ex)})
+            finally:
+                if sync_slot_id:
+                    self.job_supervisor.release_mutation_job(sync_slot_id)
             return
 
         # 5c. OIDC Discovery Proxy: /api/v1/auth/discover
@@ -3425,12 +3838,17 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
 
                 port = parts.port
                 netloc = f"{host}:{port}" if port else host
-                disc_url = urllib.parse.urlunsplit((parts.scheme, netloc, "/.well-known/openid-configuration", "", ""))
+                base_path = parts.path.rstrip("/")
+                disc_path = (
+                    base_path
+                    if base_path.endswith("/.well-known/openid-configuration")
+                    else f"{base_path}/.well-known/openid-configuration"
+                )
+                disc_url = urllib.parse.urlunsplit((parts.scheme, netloc, disc_path, "", ""))
 
+                op_ctx = self.workspace_mgr.get_context()
                 req = urllib.request.Request(disc_url, headers={"User-Agent": "KrateStudio/1.0", "Accept": "application/json"})
-                ctx_ssl = ssl.create_default_context()
-                ctx_ssl.check_hostname = False
-                ctx_ssl.verify_mode = ssl.CERT_NONE
+                ctx_ssl = self._build_discovery_ssl_context(op_ctx)
 
                 with urllib.request.urlopen(req, context=ctx_ssl, timeout=8.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
@@ -3522,7 +3940,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                     stdin_data = json.dumps({
                         "target": target_mon,
                         "mode": "local",
-                        "include_kafbat": True,
+                        "include_kafbat": bool(params.get("include_kafbat", target_mon in ("kafbat", "both", "all"))),
                     }) + "\n"
 
                 elif action in ("auth_transition", "sso_orchestrate"):
@@ -3811,13 +4229,15 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body()
                 host = body.get("host")
-                port = int(body.get("port", 22))
+                port = body.get("port", 22)
                 if not host:
                     self._send_json(400, {"error": "Missing 'host' parameter"})
                     return
                 res = RemoteSSHBootstrapper.verify_host(host, port)
                 code = 200 if res.get("ok") else 400
                 self._send_json(code, res)
+            except ValueError as ve:
+                self._send_json(400, {"ok": False, "error": str(ve)})
             except Exception as ex:
                 self._send_json(500, {"error": str(ex)})
             return
@@ -3827,7 +4247,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body()
                 host = body.get("host")
-                port = int(body.get("port", 22))
+                port = body.get("port", 22)
                 user = body.get("user", "root")
                 password = body.get("password")
                 priv_key = body.get("private_key")
@@ -3858,6 +4278,223 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {"error": f"Unknown POST endpoint: {path}"})
+
+    @staticmethod
+    def _build_discovery_ssl_context(
+        op_ctx: Optional[OperationContext] = None,
+    ) -> ssl.SSLContext:
+        from idp_watch import load_truststore_certificates  # type: ignore[reportMissingImports]
+
+        ctx_ssl = ssl.create_default_context()
+        ctx_ssl.check_hostname = True
+        ctx_ssl.verify_mode = ssl.CERT_REQUIRED
+
+        ca_files: List[str] = []
+        trust_dirs_seen: set = set()
+        env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
+        if env_ca and os.path.isfile(env_ca) and env_ca not in ca_files:
+            ca_files.append(env_ca)
+
+        if op_ctx is not None:
+            for base in (op_ctx.effective_dir, op_ctx.source_dir, op_ctx.working_dir):
+                if not base or not os.path.isdir(base):
+                    continue
+                trust_dir = os.path.join(base, "auth", "keycloak", "truststores")
+                if trust_dir not in trust_dirs_seen:
+                    trust_dirs_seen.add(trust_dir)
+                    load_truststore_certificates(ctx_ssl, trust_dir)
+                server_crt = os.path.join(base, "certs", "server.crt")
+                if os.path.isfile(server_crt) and server_crt not in ca_files:
+                    ca_files.append(server_crt)
+
+        for ca_path in ca_files:
+            try:
+                ctx_ssl.load_verify_locations(cafile=ca_path)
+            except (ssl.SSLError, OSError):
+                pass
+        return ctx_ssl
+
+    @staticmethod
+    def _build_preset_auth_request(
+        preset_id: str,
+        entries: Dict[str, Any],
+        overrides: Dict[str, Any],
+        op_ctx: OperationContext,
+    ) -> Tuple[Optional[str], Optional[dict]]:
+        """Build a pure request; the locked CLI renders and publishes artifacts."""
+        if not op_ctx.effective_dir:
+            return "Package is not installed yet. Run 'krate install' before modifying configuration.", None
+
+        modes = {
+            "standalone": "standalone",
+            "keycloak_local": "keycloak_local",
+            "keycloak-local": "keycloak_local",
+            "ping_federate": "ping_federate",
+            "ping-federate": "ping_federate",
+            "epc_production": "epc_production",
+            "epc": "epc_production",
+        }
+        mode = modes.get(preset_id)
+        if mode is None:
+            return f"Unsupported authentication preset: {preset_id}", None
+        if mode != "ping_federate":
+            return None, {"mode": mode}
+
+        installed_idp = (
+            _krate_ops.extract_installed_idp_site(op_ctx.effective_dir, entries)
+            if _krate_ops is not None and hasattr(_krate_ops, "extract_installed_idp_site")
+            else {}
+        )
+
+        idp_issuer = str(overrides.get("idp_issuer") or installed_idp.get("issuer") or "").strip()
+        if not idp_issuer:
+            return "PingFederate preset requires an IdP Issuer URL (idp_issuer).", None
+
+        claim_name = overrides.get("mfa_claim_name")
+        claim_value = overrides.get("mfa_claim_value")
+        mfa_not_asserted = overrides.get("mfa_not_asserted")
+        if claim_name is None and claim_value is None and mfa_not_asserted is None and installed_idp:
+            if installed_idp.get("mfa_claim_name") and installed_idp.get("mfa_claim_value"):
+                claim_name = installed_idp["mfa_claim_name"]
+                claim_value = installed_idp["mfa_claim_value"]
+            elif installed_idp.get("mfa_not_asserted") is True:
+                mfa_not_asserted = True
+        claim_name_text = claim_name.strip() if isinstance(claim_name, str) else ""
+        claim_value_text = claim_value.strip() if isinstance(claim_value, str) else ""
+        has_name = bool(claim_name_text)
+        has_value = bool(claim_value_text)
+        if has_name != has_value:
+            return "MFA claim name and value must be supplied together.", None
+        if has_name and mfa_not_asserted is True:
+            return "Choose either an MFA claim or MFA enforced at PingFederate.", None
+        if not has_name and mfa_not_asserted is not True:
+            return "Choose an explicit MFA stance: claim name and value, or MFA enforced at PingFederate.", None
+
+        raw_truststore = (
+            overrides.get("idp_truststore")
+            if "idp_truststore" in overrides
+            else overrides.get("truststore")
+        )
+        explicit_truststore = raw_truststore is not None and str(raw_truststore).strip() != ""
+        truststore_val: Optional[str] = None
+        if explicit_truststore:
+            truststore_val = str(raw_truststore).strip().lower()
+            if truststore_val not in ("local", "system"):
+                return (
+                    "idp_truststore must be local (CA file in auth/keycloak/truststores) or system (JVM default truststore).",
+                    None,
+                )
+        elif installed_idp.get("idp_truststore") in ("local", "system"):
+            truststore_val = installed_idp["idp_truststore"]
+
+        raw_admin = overrides.get("idp_admin_group") or overrides.get("ad_admin_group") or overrides.get("admin_group")
+        explicit_admin = isinstance(raw_admin, str) and bool(raw_admin.strip())
+        if explicit_admin:
+            admin_group_val = raw_admin.strip()
+        elif installed_idp.get("admin_group"):
+            admin_group_val = str(installed_idp["admin_group"])
+        else:
+            admin_group_val = str(entries.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS")
+
+        raw_viewer = overrides.get("idp_viewer_group") or overrides.get("ad_viewer_group") or overrides.get("viewer_group")
+        explicit_viewer = isinstance(raw_viewer, str) and bool(raw_viewer.strip())
+        if explicit_viewer:
+            viewer_group_val = raw_viewer.strip()
+        elif installed_idp.get("viewer_group"):
+            viewer_group_val = str(installed_idp["viewer_group"])
+        else:
+            viewer_group_val = str(entries.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS")
+
+        raw_groups_claim = overrides.get("groups_claim")
+        explicit_groups_claim = isinstance(raw_groups_claim, str) and bool(raw_groups_claim.strip())
+        if explicit_groups_claim:
+            groups_claim_val = raw_groups_claim.strip()
+        elif installed_idp.get("groups_claim"):
+            groups_claim_val = str(installed_idp["groups_claim"])
+        else:
+            groups_claim_val = "groups"
+
+        raw_scopes = overrides.get("scopes") if "scopes" in overrides else overrides.get("idp_scopes")
+        explicit_scopes = raw_scopes is not None
+        if explicit_scopes:
+            if isinstance(raw_scopes, list):
+                scopes_val = [str(s).strip() for s in raw_scopes if isinstance(s, str) and s.strip()]
+            elif isinstance(raw_scopes, str) and raw_scopes.strip():
+                scopes_val = [s for s in re.split(r"[\s,]+", raw_scopes.strip()) if s]
+            else:
+                return "scopes must be a list of scope names including openid", None
+            if (
+                not scopes_val
+                or "openid" not in scopes_val
+                or any(not re.fullmatch(r"[\w:.-]+", s) for s in scopes_val)
+            ):
+                return "scopes must be a list of scope names including openid", None
+            if "offline_access" in scopes_val:
+                return "dual login does not request refresh tokens; remove offline_access", None
+        elif isinstance(installed_idp.get("scopes"), list) and installed_idp["scopes"]:
+            scopes_val = [str(s) for s in installed_idp["scopes"]]
+        else:
+            scopes_val = ["openid", "profile", "email"]
+
+        raw_pub = str(entries.get("KEYCLOAK_PUBLIC_URL") or "").strip().rstrip("/")
+        root_pub = raw_pub[:-len("/identity")] if raw_pub.endswith("/identity") else raw_pub
+        issuer_base = idp_issuer.rstrip("/")
+        same_issuer = (
+            bool(installed_idp.get("issuer"))
+            and str(installed_idp["issuer"]).strip().rstrip("/") == issuer_base
+        )
+        site: Dict[str, Any] = {
+            "issuer": idp_issuer,
+            "public_url": root_pub,
+            "client_id": (
+                str(overrides.get("idp_client_id") or installed_idp.get("client_id") or "krate-keycloak").strip()
+                or "krate-keycloak"
+            ),
+            "viewer_group": viewer_group_val,
+            "admin_group": admin_group_val,
+            "groups_claim": groups_claim_val,
+            "scopes": scopes_val,
+            "authorization_url": str(
+                overrides.get("authorization_url")
+                or overrides.get("authorization_endpoint")
+                or (installed_idp.get("authorization_url") if same_issuer else None)
+                or f"{issuer_base}/as/authorization.oauth2"
+            ),
+            "token_url": str(
+                overrides.get("token_url")
+                or overrides.get("token_endpoint")
+                or (installed_idp.get("token_url") if same_issuer else None)
+                or f"{issuer_base}/as/token.oauth2"
+            ),
+            "userinfo_url": str(
+                overrides.get("userinfo_url")
+                or overrides.get("userinfo_endpoint")
+                or (installed_idp.get("userinfo_url") if same_issuer else None)
+                or f"{issuer_base}/idp/userinfo.openid"
+            ),
+            "jwks_url": str(
+                overrides.get("jwks_url")
+                or overrides.get("jwks_uri")
+                or (installed_idp.get("jwks_url") if same_issuer else None)
+                or f"{issuer_base}/pf/JWKS"
+            ),
+        }
+        if explicit_admin:
+            site["_explicit_admin_group"] = True
+        if explicit_viewer:
+            site["_explicit_viewer_group"] = True
+        if explicit_groups_claim:
+            site["_explicit_groups_claim"] = True
+        if explicit_scopes:
+            site["_explicit_scopes"] = True
+        if truststore_val is not None:
+            site["idp_truststore"] = truststore_val
+        if has_name:
+            site["mfa_claim_name"] = claim_name_text
+            site["mfa_claim_value"] = claim_value_text
+        else:
+            site["mfa_not_asserted"] = True
+        return None, {"mode": mode, "site": site}
 
     # --- SSE Streaming Handler ---
     def _handle_sse_stream(self, job_id: str, query: dict) -> None:
@@ -3917,6 +4554,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
                             "status": job.status,
                             "exit_code": job.exit_code,
                             "ephemeral": job.consume_ephemeral(),
+                            "result": job.result,
                         })
                         done_msg = f"event: done\ndata: {done_payload}\n\n"
                         try:

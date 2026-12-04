@@ -244,8 +244,8 @@ request.
   (Compose compares the file digest `KRATE_UI_AUTH_SHA` it writes to `.env`);
   an unchanged re-apply prints `Kafbat UI unchanged ... user sessions kept`.
   The proxy follows the same rule: `krate start`, `krate install` and
-  `krate auth apply` write `KRATE_PROXY_CONF_SHA` (a digest of `nginx.conf`
-  and `certs/server.{crt,key}`) and `KRATE_PROXY_PUBLIC_HOST` to `.env`, both
+  `krate auth apply` write `KRATE_PROXY_CONF_SHA` (a digest of `nginx.conf`,
+  `nginx-stream.conf`, and `certs/server.{crt,key}`) and `KRATE_PROXY_PUBLIC_HOST` to `.env`, both
   part of the proxy's environment, so the proxy is recreated exactly when the
   release's `nginx.conf`, the certificate or the public host changed. A plain
   `krate restart proxy` reloads files but keeps the old environment.
@@ -437,14 +437,14 @@ Before an identity upgrade, take a backup. `./krate identity backup <file>`
 writes an encrypted and integrity-sealed archive (AES-256 plus an HMAC-SHA256
 tag that `restore` verifies before decrypting; passphrase from
 `KRATE_BACKUP_PASSPHRASE` or prompted) with mode 600. It holds the `pg_dump`
-and the admin user, admin password and the two client secrets that were valid
+and the admin user, admin password and the four client secrets that were valid
 at that time. Protect the backup and its passphrase as identity data under
 site policy.
 
 For recovery, use a separately provisioned recovery host with the same pinned
 PostgreSQL and Keycloak versions. Run `./krate identity up` there, then
 `./krate identity down` and `./krate identity restore <file>`. `restore`
-refuses to run while Keycloak is up, writes the four secrets from the archive
+refuses to run while Keycloak is up, writes the six keys from the archive
 into that host's `.env` where they differ, and verifies readiness, the admin
 login and the `krate-cli` login afterwards. The database password stays the
 recovery host's own: roles are not part of the dump. Never restore over an
