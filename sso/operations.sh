@@ -524,13 +524,22 @@ _reconcile_config_service() {
     return 0
   fi
   if [[ "$proj" == "$mon_proj" ]]; then
-    local mon_cid mon_any_cid
+    local mon_cid
     mon_cid="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$svc" 2>/dev/null | head -1 || true)"
     if [[ "$reason" == "auth_transition" ]]; then
-      mon_any_cid="$(docker ps -aq --filter "label=com.docker.compose.project=$proj" 2>/dev/null | head -1 || true)"
-      if [[ -n "$mon_cid" || -n "$mon_any_cid" || -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; then
-        "$SCRIPT_DIR/krate" monitor up >&2 || return $?
+      local mon_running="$mon_cid"
+      if [[ -z "$mon_running" ]]; then
+        mon_running="$(docker ps -q --filter "label=com.docker.compose.project=$proj" 2>/dev/null | head -1 || true)"
       fi
+      if [[ -n "$mon_running" && -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; then
+        python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["monitoring_was_running"]=True; json.dump(d,open(p,"w"),indent=2)' "$SCRIPT_DIR/auth/.operation-recovery/current.json" 2>/dev/null || true
+      elif [[ -z "$mon_running" && -f "$SCRIPT_DIR/auth/.operation-recovery/current.json" ]]; then
+        if grep -Eq '"operation":[[:space:]]*"auth_transition"|"monitoring_was_running":[[:space:]]*true' "$SCRIPT_DIR/auth/.operation-recovery/current.json" 2>/dev/null; then
+          mon_running="recover"
+        fi
+      fi
+      [[ -n "$mon_running" ]] || return 0
+      "$SCRIPT_DIR/krate" monitor up >&2 || return $?
     else
       [[ -n "$mon_cid" ]] || return 0
       monitor_compose up -d --pull never --no-build --no-deps "$svc" >&2 || return $?

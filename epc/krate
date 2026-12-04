@@ -650,8 +650,9 @@ compose_cmd() {
       epc_require_restart_storage "$KAFKA_DATA_DIR" "$KAFKA_DATA_FS_UUID" "${2:-}" || return 1
     fi
   fi
-  sync_image_pins "$ENV_FILE" "$ENV_TEMPLATE"
-  resolve_local_ui_image "$@"
+  sync_image_pins "$ENV_FILE" "$ENV_TEMPLATE" || return $?
+  resolve_local_ui_image "$@" || return $?
+  KRATE_COMPOSE_PREFLIGHT_OK=false
   if [[ -f "$ENV_FILE" ]] && identity_profile_enabled; then
     require_sso_compose
     local with_sso=true
@@ -659,11 +660,14 @@ compose_cmd() {
       # Until `krate identity up` has made the site files (Compose bind-mounts
       # them; were they missing, Docker would create root-owned directories in
       # their place) and the database, the brokers start without identity.
-      local f
+      local f id_state
       for f in auth/keycloak/krate-realm.json auth/keycloak/db-tls/ca.crt; do
         [[ -f "$SCRIPT_DIR/$f" ]] || with_sso=false
       done
-      if $with_sso && [[ "$(identity_state)" == pristine ]]; then with_sso=false; fi
+      if $with_sso; then
+        id_state="$(identity_state)" || return $?
+        [[ "$id_state" == pristine ]] && with_sso=false
+      fi
       if ! $with_sso; then
         if [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" ]]; then
           die "Kafbat UI is in runtime.yml mode and needs Keycloak. Run: krate identity up"
@@ -671,7 +675,7 @@ compose_cmd() {
         warn "Identity services skipped (run: krate identity up)"
       fi
       if [[ "$(env_value KAFKA_UI_AUTH_CONFIG)" == "runtime.yml" ]]; then
-        "${COMPOSE_BIN[@]}" -p "$(cluster_project)" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --profile sso config --format json | python3 "$(sso_dir)/preflight.py" --directory "$SCRIPT_DIR" --mode runtime.yml
+        "${COMPOSE_BIN[@]}" -p "$(cluster_project)" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --profile sso config --format json | python3 "$(sso_dir)/preflight.py" --directory "$SCRIPT_DIR" --mode runtime.yml || return $?
         shift
         set -- up --pull never --no-build "$@"
       fi
@@ -684,6 +688,7 @@ compose_cmd() {
       set -- --profile sso "$@"
     fi
   fi
+  KRATE_COMPOSE_PREFLIGHT_OK=true
   KRATE_SSO_DIR="$(sso_dir)" "${COMPOSE_BIN[@]}" -p "$(cluster_project)" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
 }
 
@@ -3636,7 +3641,9 @@ cmd_start() {
     compose_cmd up -d "$svc"
   else
     info "Starting cluster..."
+    KRATE_COMPOSE_PREFLIGHT_OK=false
     if ! compose_cmd up -d; then
+      [[ "${KRATE_COMPOSE_PREFLIGHT_OK:-false}" == true ]] || return 1
       info "Retrying cluster startup after initial service transition..."
       sleep 3
       compose_cmd up -d

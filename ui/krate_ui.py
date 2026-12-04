@@ -4366,6 +4366,28 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
         else:
             groups_claim_val = "groups"
 
+        raw_scopes = overrides.get("scopes") if "scopes" in overrides else overrides.get("idp_scopes")
+        explicit_scopes = raw_scopes is not None
+        if explicit_scopes:
+            if isinstance(raw_scopes, list):
+                scopes_val = [str(s).strip() for s in raw_scopes if isinstance(s, str) and s.strip()]
+            elif isinstance(raw_scopes, str) and raw_scopes.strip():
+                scopes_val = [s for s in re.split(r"[\s,]+", raw_scopes.strip()) if s]
+            else:
+                return "scopes must be a list of scope names including openid", None
+            if (
+                not scopes_val
+                or "openid" not in scopes_val
+                or any(not re.fullmatch(r"[\w:.-]+", s) for s in scopes_val)
+            ):
+                return "scopes must be a list of scope names including openid", None
+            if "offline_access" in scopes_val:
+                return "dual login does not request refresh tokens; remove offline_access", None
+        elif isinstance(installed_idp.get("scopes"), list) and installed_idp["scopes"]:
+            scopes_val = [str(s) for s in installed_idp["scopes"]]
+        else:
+            scopes_val = ["openid", "profile", "email"]
+
         raw_pub = str(entries.get("KEYCLOAK_PUBLIC_URL") or "").strip().rstrip("/")
         root_pub = raw_pub[:-len("/identity")] if raw_pub.endswith("/identity") else raw_pub
         issuer_base = idp_issuer.rstrip("/")
@@ -4383,7 +4405,7 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
             "viewer_group": viewer_group_val,
             "admin_group": admin_group_val,
             "groups_claim": groups_claim_val,
-            "scopes": ["openid", "profile", "email"],
+            "scopes": scopes_val,
             "authorization_url": str(
                 overrides.get("authorization_url")
                 or overrides.get("authorization_endpoint")
@@ -4417,6 +4439,8 @@ class KrateUIHandler(http.server.BaseHTTPRequestHandler):
             site["_explicit_groups_claim"] = True
         if explicit_truststore:
             site["_explicit_truststore"] = True
+        if explicit_scopes:
+            site["_explicit_scopes"] = True
         if truststore_val is not None:
             site["idp_truststore"] = truststore_val
         if has_name:

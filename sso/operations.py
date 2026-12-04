@@ -800,6 +800,16 @@ def extract_installed_idp_site(
                 out["userinfo_url"] = str(cfg["userInfoUrl"])
             if cfg.get("jwksUrl"):
                 out["jwks_url"] = str(cfg["jwksUrl"])
+            raw_default_scope = cfg.get("defaultScope")
+            if isinstance(raw_default_scope, str) and raw_default_scope.strip():
+                parsed_scopes = [s for s in raw_default_scope.split() if s]
+                if (
+                    parsed_scopes
+                    and "openid" in parsed_scopes
+                    and "offline_access" not in parsed_scopes
+                    and all(re.fullmatch(r"[\w:.-]+", s) for s in parsed_scopes)
+                ):
+                    out["scopes"] = parsed_scopes
             if cfg.get("filteredByClaim") == "true" and cfg.get("claimFilterName") and cfg.get("claimFilterValue"):
                 out["mfa_claim_name"] = str(cfg["claimFilterName"])
                 out["mfa_claim_value"] = str(cfg["claimFilterValue"])
@@ -873,6 +883,7 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         explicit_viewer = bool(site.pop("_explicit_viewer_group", False))
         explicit_groups_claim = bool(site.pop("_explicit_groups_claim", False))
         explicit_truststore = bool(site.pop("_explicit_truststore", False))
+        explicit_scopes = bool(site.pop("_explicit_scopes", False))
 
         if "idp_admin_group" in site:
             site["admin_group"] = site.pop("idp_admin_group")
@@ -880,6 +891,14 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
         if "idp_viewer_group" in site:
             site["viewer_group"] = site.pop("idp_viewer_group")
             explicit_viewer = True
+        if "idp_scopes" in site:
+            raw_idp_scopes = site.pop("idp_scopes")
+            site["scopes"] = (
+                [s for s in re.split(r"[\s,]+", raw_idp_scopes.strip()) if s]
+                if isinstance(raw_idp_scopes, str)
+                else raw_idp_scopes
+            )
+            explicit_scopes = True
 
         dest_admin = (candidate_env.get("KEYCLOAK_ADMIN_GROUP") or "KRATE_ADMINS").strip() or "KRATE_ADMINS"
         dest_viewer = (candidate_env.get("KEYCLOAK_VIEWER_GROUP") or "KRATE_VIEWERS").strip() or "KRATE_VIEWERS"
@@ -895,6 +914,10 @@ def _plan_auth_preset(ws: Dict[str, Any], preset: Any, candidate_env: Dict[str, 
             not site.get("groups_claim") or site.get("groups_claim") == "groups"
         ):
             site["groups_claim"] = installed_idp["groups_claim"]
+        if installed_idp.get("scopes") and not explicit_scopes and (
+            not site.get("scopes") or site.get("scopes") == ["openid", "profile", "email"]
+        ):
+            site["scopes"] = list(installed_idp["scopes"])
 
         if not site.get("idp_truststore"):
             if site.get("truststore"):

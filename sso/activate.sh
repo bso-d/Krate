@@ -21,7 +21,7 @@ apply_auth() {
     die "Keycloak is not ready. Run: krate identity up (then: krate identity status)"
   fi
   # Render into the validator's stdin: credentials never reach terminal output.
-  compose_cmd config --format json | python3 "$sso_dir/preflight.py" --directory "$SCRIPT_DIR" --mode "$mode"
+  compose_cmd config --format json | python3 "$sso_dir/preflight.py" --directory "$SCRIPT_DIR" --mode "$mode" || return $?
   if [[ "$mode" == runtime.yml ]]; then
     # Keycloak and its realm change below: the same lock the identity commands hold.
     identity_lock
