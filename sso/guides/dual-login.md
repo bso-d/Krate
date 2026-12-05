@@ -177,9 +177,10 @@ requests were refused with 403 (K3).
 
 The gate saw the viewer read clusters, brokers, topics, topic configurations,
 active producers, consumer groups and lag with 200 (K2). It saw every entry in
-the "cannot" column refused with 403 (K2 to K4) except Kafka Connect, the schema
-create and delete requests and the related-files upload, which no case saw
-refused. The "can" entries for topic analysis results, schemas, connectors,
+the "cannot" column refused with 403 (K2 to K4, and related-files upload plus
+`GET /api/config` in K35) except Kafka Connect and the schema create and delete
+requests, which fail with 500 or 400 because those services are not deployed
+(K3, K35). The "can" entries for topic analysis results, schemas, connectors,
 client quotas and audit rest on the role configuration alone.
 
 Two endpoints have no role check in Kafbat v1.5.0 and are reachable by every
@@ -758,9 +759,19 @@ without ever reaching PingFederate, so the upstream change is not even
 consulted. The bound on a session that is only left to time is the idle limit
 (`KEYCLOAK_SESSION_IDLE_MINUTES`, default 15 minutes) and the absolute maximum
 (`KEYCLOAK_SESSION_MAX_HOURS`, default 8 hours, gate row K37), whichever comes
-first. Gate row P20 will measure the window an upstream change alone leaves open
-for a brokered user; until it has run, the 15 minutes and 8 hours are the
-configured limits, not measured ones.
+first. A hand walk of gate row P20's steps (no candidate-bound gate receipt
+yet) measured the window an upstream disable or delete alone leaves open for a
+brokered user: at all 12 polls from 5 s to 330 s after the change — longer
+than the 5-minute access-token lifetime — both open Kafbat sessions answered
+200, the deleted user's included; a realm-cookie re-login started a new Kafbat
+session without any hop to the identity provider. The 15 minutes and 8 hours
+are still the configured limits, not measured ones. What cuts such a session
+off is the Krate-side two-step above: after `./krate identity users disable`
+the realm refused the next brokered sign-in with HTTP 400 "Account is
+disabled, contact your administrator." and stored one
+IDENTITY_PROVIDER_LOGIN_ERROR event with error `user_disabled`, and after
+`./krate identity users logout` the old SESSION stopped answering 200 0.01 s
+after the command returned (it took 2.31 s).
 
 ### Break-glass: local users
 

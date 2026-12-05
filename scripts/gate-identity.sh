@@ -122,6 +122,10 @@ Usage: $0 [--edition-dir DIR] [--project NAME] [--https-port N] [--http-port N]
                    keeps the receipt's .state for the kept fixture's readers)
   --no-screenshots skip the end-user screenshot story (X1/X3/X4 leave the required inventory)
   --no-static      skip gmake check / git diff --check (S1-S4 leave the required inventory)
+
+Environment:
+  P20_WINDOW       Phase 3 row P20: seconds of the P20 open-session window, default 330, minimum 30
+                    (passed to scripts/gate/phase3_broker.py --p20-window)
 EOF
 }
 
@@ -183,6 +187,10 @@ if [[ -n "$SESSION_MAX_HOURS" ]]; then
     || { echo "--session-max-hours must be a whole number of at least 1 (sso/identity.py KEYCLOAK_SESSION_MAX_HOURS)" >&2; exit 2; }
   [[ "$PHASE" == 4a || "$PHASE" == 4b ]] \
     || { echo "--session-max-hours runs with --phase 4a or 4b only (the session-maximum rows are U27, V23 and K37)" >&2; exit 2; }
+fi
+if [[ -n "${P20_WINDOW:-}" ]]; then
+  [[ "$P20_WINDOW" =~ ^[0-9]+$ && "$P20_WINDOW" -ge 30 ]] \
+    || { echo "P20_WINDOW must be a whole number of seconds of at least 30 (the P20 open-session window; scripts/gate/phase3_broker.py --p20-window)" >&2; exit 2; }
 fi
 # ── browser vantage (TOPOFIX F3/F4/F9): the agent is the VM vantage; its preflight reads the
 # Mac agent's hello here, before anything is started, like the --repo checks above. ──
@@ -493,8 +501,8 @@ J7_REQUIRED=false
 REQUIRED_P1=(S1 S2 S3 S4 H1 H2 H3 F1 F2 F3 F4 F5 F6 G1 G2 G3 G4 G5 G6 G7 G8 A1 A2 A3 A4 A5 B1 B2 B3 B4 B5 B6 B7 C1 C2 C3 C4 C5 C6 I1 I2 I3 I4 I5 D1 D2 D3 D4 D5 D6 D7 E1 E2 E3 E4 E5 E6 E7 E8 J1 J2 J3 J4 J5 J6 J7 Z1)
 as_root() { if [[ "$(id -u)" == 0 ]]; then "$@"; else sudo "$@"; fi; }
 if { [[ "$(id -u)" == 0 ]] || sudo -n true 2>/dev/null; } && command -v logrotate >/dev/null 2>&1; then J7_REQUIRED=true; fi
-REQUIRED_P2=(K1 K2 K3 K4 K5 K6 K7 K8 K9 K10 K11 K12 K13 K14 K15 K16 K18 K19 K20 K21 K22 K23 K24 K25 K26 K27 K28 K30 K31 K32 K33 K34 M1 M2 Z2)
-REQUIRED_P3=(P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P18 P22 P23 P24 P25 P26 P27 Z3)
+REQUIRED_P2=(K1 K2 K3 K4 K5 K6 K7 K8 K9 K10 K11 K12 K13 K14 K15 K16 K18 K19 K20 K21 K22 K23 K24 K25 K26 K27 K28 K30 K31 K32 K33 K34 K35 K36 M1 M2 Z2)
+REQUIRED_P3=(P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 P22 P23 P24 P25 P26 P27 Z3)
 REQUIRED_X=(X1)
 # Phase 4 inventories (PHASE4-INSTRUCTIONS-v3.md section 5): a slice is REQUIRED_P1
 # plus its own rows, and it holds no Phase 2/3 ids (on an EPC edition directory the
@@ -504,7 +512,7 @@ REQUIRED_X=(X1)
 REQUIRED_P4A=(U1 U2 U3 U4 U5 U6 U7 U8 U9 U10 U11 U12 U13 U14 U15 U16 U17 U18 U19 U20 U21a U21b U22 U23 U24 U25 U26 U28 U29 X3 Z4a)
 REQUIRED_P4B=(V1 V2 V3 V4 V5 V6 V7 V8 V9 V10 V11 V12 V13 V14 V15 V16 V17 V18 V19 V20 V21 V22 V24 X4 Z4b)
 REQUIRED_P4C=(W1 W2 W3 W4 W5 W6 W7)
-REQUIRED_P5=(KA0 KA1 KA2 KA3 KA4 KA15 KA5 KA6 KA7 KA8 KA9 KA10 KA11 KA12 KA13 KA14 Z5)
+REQUIRED_P5=(KA0 KA1 KA2 KA3 KA4 KA15 KA5 KA6 KA7 KA8 KA9 KA10 KA11 KA16 KA12 KA13 KA14 Z5)
 SESSION_P4A=(U27 K37)
 SESSION_P4B=(U27 V23)
 phase4_session_ids() { case "$1" in 4a) printf '%s\n' "${SESSION_P4A[@]}" ;; 4b) printf '%s\n' "${SESSION_P4B[@]}" ;; esac; }
@@ -613,7 +621,8 @@ add_secret() { # VALUE [temp]: a value redacted from every published file and se
   local s
   [[ -n "$1" && "$1" != changeme && "$1" != REPLACE_ME ]] || return 0
   for s in "${SECRETS[@]}"; do [[ "$s" == "$1" ]] && return 0; done
-  SECRETS+=("$1"); printf '%s\n' "$1" >> "$SECRETS_FILE"
+  SECRETS+=("$1")
+  printf '%s\n' "$1" >> "$SECRETS_FILE" || { log "BUG: add_secret could not append to $SECRETS_FILE; a secret just registered in memory would never be redacted from published files"; return 1; }
   [[ "${2:-}" != temp ]] || TEMP_SECRETS+=("$1")
 }
 collect_secrets() { # every password/secret/key of the fixture .env files
@@ -653,10 +662,14 @@ kc_http() { # path on keycloak:<port> from inside the identity network → HTTP 
 }
 kcadm_master() { # kcadm args, authenticated as the master admin from .env (password via env, never argv); the session file is removed again
   local c rc; c="$(cid keycloak)"
+  # An empty container id (Keycloak absent/not yet named) must not reach `docker exec ""`, which
+  # would otherwise run against an empty container name and surface as a confusing docker error
+  # far from the real cause; fail here with a clear reason instead.
+  [[ -n "$c" ]] || { log "kcadm_master: cid keycloak returned no container id"; return 1; }
   KC_CLI_PASSWORD="$(envv KEYCLOAK_ADMIN_PASSWORD)" docker exec -e KC_CLI_PASSWORD "$c" /opt/keycloak/bin/kcadm.sh config credentials \
     --server http://localhost:8080/identity --realm master --user "$(envv KEYCLOAK_ADMIN_USER)" --config /tmp/kcadm-gate.config >/dev/null 2>&1 || return 1
   docker exec "$c" /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/kcadm-gate.config 2>>"$RAW"; rc=$?
-  docker exec "$c" rm -f /tmp/kcadm-gate.config >/dev/null 2>&1
+  docker exec "$c" rm -f /tmp/kcadm-gate.config >/dev/null 2>&1 || true  # best effort: a leftover config in the container is harmless and overwritten next call
   return $rc
 }
 master_users() { kcadm_master get users -r master --fields username --format csv --noquotes | sort | tr '\n' ' '; }
@@ -686,7 +699,7 @@ temp_password() { printf '%s\n' "$1" | awk '/Temporary password for/{getline; pr
 add_user() { # name [--viewer|--admin] → temp password in TEMP_PW
   cap "$KRATE" identity users add "$@" || return 1
   TEMP_PW="$(temp_password "$CAP")"
-  add_secret "$TEMP_PW" temp
+  add_secret "$TEMP_PW" temp || return 1  # a temp password that could not be registered for redaction must fail the creation
   [[ -n "$TEMP_PW" ]]
 }
 flow() { # keycloak_login_flow.py wrapper; secrets through the environment; the proxy certificate is pinned
@@ -750,22 +763,24 @@ seed_fixture_env() {
 fixture_env() {
   seed_fixture_env
   FIXTURE_OWNED=true
-  "$KRATE" config set "KRATE_PROJECT=$PROJECT" >/dev/null
-  "$KRATE" config set "KAFKA_UI_HTTPS_PORT=$HTTPS_PORT" >/dev/null
-  "$KRATE" config set "KAFKA_UI_HTTP_PORT=$HTTP_PORT" >/dev/null
-  "$KRATE" config set "KEYCLOAK_PUBLIC_URL=$BASE/identity" >/dev/null
-  "$KRATE" config set "KRATE_IDENTITY_SUBNET=$SUBNET" >/dev/null
-  "$KRATE" config set "KRATE_IDENTITY_PROXY_IP=$PROXY_IP" >/dev/null
-  "$KRATE" config set "KRATE_IDENTITY_IP_RANGE=$IP_RANGE" >/dev/null
+  "$KRATE" config set "KRATE_PROJECT=$PROJECT" >/dev/null || return $?
+  "$KRATE" config set "KAFKA_UI_HTTPS_PORT=$HTTPS_PORT" >/dev/null || return $?
+  "$KRATE" config set "KAFKA_UI_HTTP_PORT=$HTTP_PORT" >/dev/null || return $?
+  "$KRATE" config set "KEYCLOAK_PUBLIC_URL=$BASE/identity" >/dev/null || return $?
+  "$KRATE" config set "KRATE_IDENTITY_SUBNET=$SUBNET" >/dev/null || return $?
+  "$KRATE" config set "KRATE_IDENTITY_PROXY_IP=$PROXY_IP" >/dev/null || return $?
+  "$KRATE" config set "KRATE_IDENTITY_IP_RANGE=$IP_RANGE" >/dev/null || return $?
   # Monitoring ports of the fixture (the defaults may be in use on a developer host);
   # the curl() wrapper resolves the public name for PERSES_GATE_PORT.
-  "$KRATE" config set "GRAFANA_PORT=$GRAFANA_GATE_PORT" >/dev/null; "$KRATE" config set "PROM_PORT=$PROM_GATE_PORT" >/dev/null
-  "$KRATE" config set "LOKI_PORT=$LOKI_GATE_PORT" >/dev/null; "$KRATE" config set "PERSES_PORT=$PERSES_GATE_PORT" >/dev/null
+  "$KRATE" config set "GRAFANA_PORT=$GRAFANA_GATE_PORT" >/dev/null || return $?
+  "$KRATE" config set "PROM_PORT=$PROM_GATE_PORT" >/dev/null || return $?
+  "$KRATE" config set "LOKI_PORT=$LOKI_GATE_PORT" >/dev/null || return $?
+  "$KRATE" config set "PERSES_PORT=$PERSES_GATE_PORT" >/dev/null || return $?
   # --session-max-hours N (Phase 4 companion runs): the value must be in .env before
   # the realm is created — KEYCLOAK_SESSION_MAX_HOURS is applied at realm creation
   # only (the realm plan's ssoSessionMaxLifespan, sso/identity.py), and this gate's
   # realm is new, so the plan applies.
-  [[ -z "$SESSION_MAX_HOURS" ]] || "$KRATE" config set "KEYCLOAK_SESSION_MAX_HOURS=$SESSION_MAX_HOURS" >/dev/null
+  [[ -z "$SESSION_MAX_HOURS" ]] || "$KRATE" config set "KEYCLOAK_SESSION_MAX_HOURS=$SESSION_MAX_HOURS" >/dev/null || return $?
   PG_IMAGE="$(envv KEYCLOAK_DB_IMAGE)"
 }
 host_conflicts() { # other krate installations on this Docker host block a run (one installation per host by design)
@@ -851,7 +866,8 @@ run_static() {
 run_phase1() {
   local rc rc2 before after names codes ip ev kcid dbid reason uid users_at_backup cli_after_rotate db_before tampered_out wrong_out saved good_db real_docker
   section "Phase 1 fixture: $EDITION, project $PROJECT, $BASE, no brokers"
-  fixture_reset; fixture_env
+  fixture_reset
+  fixture_env || { log "fixture_env failed; refusing to run on an unusable fixture"; exit 1; }
   cap "$KRATE" gen-cert; st=$?; ok_if H1 1 H "$st" "gen-cert: $(printf '%s' "$CAP" | tail -1 | cut -c1-100)"
 
   # ── J: subnet clash refused before anything is created (identity up AND start) ──
@@ -1176,10 +1192,14 @@ stub_up_for_broker() { # the 4b stand-in prelude; sets SC_STUB, writes $STUB_DIR
   rm -f "$ED/auth/ui/runtime.yml" "$ED/auth/keycloak/pingfederate-idp.json"  # the stale-plan trap (b51fe90)
   cap "$STUB" up --project "$PROJECT" --edition-dir "$ED" --base "$BASE" --port "$STUB_PORT" --out "$STUB_DIR" --cluster "$cluster"; SC_STUB=$?
   [[ $SC_STUB -eq 0 ]] || { log "broker prelude: stub_idp.sh up failed (exit $SC_STUB): $(printf '%s' "$CAP" | grep -E '^stub:' | tail -1 | cut -c1-160)"; return 1; }
-  for f in .admin-pw .client-secret .user-pw; do add_secret "$(tr -d '\n' < "$STUB_DIR/$f")"; done
-  mkdir -p "$ED/auth/keycloak/truststores"
-  cp "$STUB_DIR/stub.crt" "$ED/auth/keycloak/truststores/gate3-stand-in.crt"; chmod 644 "$ED/auth/keycloak/truststores/gate3-stand-in.crt"
-  set_env_raw PING_KEYCLOAK_CLIENT_SECRET "$(tr -d '\n' < "$STUB_DIR/.client-secret")"; collect_secrets
+  for f in .admin-pw .client-secret .user-pw; do
+    add_secret "$(tr -d '\n' < "$STUB_DIR/$f")" || { SC_STUB=1; log "broker prelude: add_secret failed for $STUB_DIR/$f"; return 1; }
+  done
+  mkdir -p "$ED/auth/keycloak/truststores" || { SC_STUB=1; log "broker prelude: could not create $ED/auth/keycloak/truststores"; return 1; }
+  cp "$STUB_DIR/stub.crt" "$ED/auth/keycloak/truststores/gate3-stand-in.crt" || { SC_STUB=1; log "broker prelude: could not copy the stand-in PEM to the truststore"; return 1; }
+  chmod 644 "$ED/auth/keycloak/truststores/gate3-stand-in.crt" || { SC_STUB=1; log "broker prelude: could not chmod the stand-in PEM"; return 1; }
+  set_env_raw PING_KEYCLOAK_CLIENT_SECRET "$(tr -d '\n' < "$STUB_DIR/.client-secret")" || { SC_STUB=1; log "broker prelude: set_env_raw PING_KEYCLOAK_CLIENT_SECRET failed"; return 1; }
+  collect_secrets || { SC_STUB=1; log "broker prelude: collect_secrets failed"; return 1; }
   log "broker prelude: stand-in up on 127.0.0.1:$STUB_PORT (cluster $cluster); site file $STUB_DIR/site.json"
 }
 start_cluster() { # [--local] [--broker] [--monitor-realm]
@@ -1318,10 +1338,12 @@ run_phase2() {
 # ═══════════════════════════ phase 3 ═══════════════════════════
 kcadm_master_in() { # FILE kcadm-args...: kcadm_master with the JSON body FILE on stdin (full representations, never -n)
   local c rc file="$1"; shift; c="$(cid keycloak)"
+  # Same shape as kcadm_master: an empty container id must not reach `docker exec ""`.
+  [[ -n "$c" ]] || { log "kcadm_master_in: cid keycloak returned no container id"; return 1; }
   KC_CLI_PASSWORD="$(envv KEYCLOAK_ADMIN_PASSWORD)" docker exec -e KC_CLI_PASSWORD "$c" /opt/keycloak/bin/kcadm.sh config credentials \
     --server http://localhost:8080/identity --realm master --user "$(envv KEYCLOAK_ADMIN_USER)" --config /tmp/kcadm-gate.config >/dev/null 2>&1 || return 1
   docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/kcadm-gate.config < "$file" 2>>"$RAW"; rc=$?
-  docker exec "$c" rm -f /tmp/kcadm-gate.config >/dev/null 2>&1
+  docker exec "$c" rm -f /tmp/kcadm-gate.config >/dev/null 2>&1 || true  # best effort: a leftover config in the container is harmless and overwritten next call
   return $rc
 }
 realm_state() { # phase3_realm.py args...: the realm's brokering state (admin password through the environment); diffs on stderr into CAP
@@ -1331,7 +1353,7 @@ realm_diffs() { printf '%s\n' "$1" | grep -E '^phase3_realm:' | sed 's/^phase3_r
 preflight_runtime() { compose config --format json 2>>"$RAW" | python3 -I "$SSO/preflight.py" --directory "$ED" --mode runtime.yml; }
 run_phase3() {
   local rc rc2 rc3 ev before after names id result evidence plan pem pem2 sha sha2 cluster a b c j kc1 kc2 kc3 local_pw reason
-  local refused stance user_uid events_before events_after pf_rc ap_rc rs_rc ad_rc wd_rc rs2_rc d e f g h w k l e2 jb  # P18's and P14's own variables (the MFA-stance row, P14's journal count)
+  local refused stance user_uid events_before events_after pf_rc ap_rc rs_rc ad_rc wd_rc rs2_rc d e f g h w k l e2 jb m p18base_out p18base_rc p18base_status p18base_evidence otp_seed_rc1 otp_seed_rc2  # P18's and P14's own variables (the MFA-stance row, P14's journal count)
   section "Phase 3 fixture: the Phase 2 stack + the stand-in IdP (stub_idp.sh, port $STUB_PORT) brokered into realm krate"
   if [[ "$EDITION" != kraft ]]; then
     for id in "${REQUIRED_P3[@]}"; do [[ "$id" == Z* ]] || record "$id" 3 P NOT_RUN "Phase 3 runtime fixture is KRaft on this runner (Phase 2's Kafbat stack); EPC runtime is covered by the Phase 1 receipt inside the Linux VM"; done
@@ -1339,14 +1361,39 @@ run_phase3() {
   fi
   plan="$ED/auth/keycloak/pingfederate-idp.json"
   cluster="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["rbac"]["roles"][0]["clusters"][0])' "$ED/auth/ui/runtime.yml" 2>/dev/null)"
+  # p3_all_fail REASON: records every non-Z Phase 3 row FAIL with REASON, exactly like the existing
+  # "stand-in IdP not started" branch below — reused by every prelude step whose own failure would
+  # otherwise leave later rows running against a half-set-up fixture (missing secret registration,
+  # missing PEM, missing environment value) instead of failing cleanly with a clear reason.
+  p3_all_fail() {
+    local reason_text="$1" fail_id
+    for fail_id in "${REQUIRED_P3[@]}"; do [[ "$fail_id" == Z* || -n "${SEEN[$fail_id]:-}" ]] || record "$fail_id" 3 P FAIL "$reason_text"; done
+  }
+  # p3_register_otp_seeds: every TOTP seed stub_idp.sh issued (add-user --otp) is a secret for the
+  # leak scan. Reads $STUB_DIR/.otp-issued (the cumulative ledger stub_idp.sh appends one base32
+  # seed per line to) line by line and calls add_secret for each non-empty line; a failed
+  # add_secret logs and returns 1 so the caller can fail the affected evidence loudly instead of
+  # silently under-registering a secret. The loop variable is "seed", not one of run_phase3's row-term
+  # single-letter variables (a b c d e f g h j k l m w — the P18 block also uses f), so a future rename
+  # anywhere above or below this function cannot silently shadow it.
+  p3_register_otp_seeds() {
+    local seed
+    [[ -f "$STUB_DIR/.otp-issued" ]] || return 0
+    while IFS= read -r seed; do
+      [[ -n "$seed" ]] || continue
+      add_secret "$seed" || { log "p3_register_otp_seeds: add_secret failed for a seed from $STUB_DIR/.otp-issued"; return 1; }
+    done < "$STUB_DIR/.otp-issued"
+  }
   # ── the stand-in IdP is a prerequisite inside the inventory: when it cannot start, every row fails with the reason ──
   cap "$STUB" up --project "$PROJECT" --edition-dir "$ED" --base "$BASE" --port "$STUB_PORT" --out "$STUB_DIR" --cluster "${cluster:-cluster-1-kraft}"; rc=$?
   if [[ $rc -ne 0 ]]; then
     reason="$(printf '%s' "$CAP" | grep -E '^stub:' | tail -1 | cut -c1-160)"
-    for id in "${REQUIRED_P3[@]}"; do [[ "$id" == Z* ]] || record "$id" 3 P FAIL "stand-in IdP not started (exit $rc): ${reason:-see run.log}"; done
+    p3_all_fail "stand-in IdP not started (exit $rc): ${reason:-see run.log}"
     return
   fi
-  for ev in .admin-pw .client-secret .user-pw; do add_secret "$(tr -d '\n' < "$STUB_DIR/$ev")"; done
+  for ev in .admin-pw .client-secret .user-pw; do
+    add_secret "$(tr -d '\n' < "$STUB_DIR/$ev")" || { p3_all_fail "stand-in prelude: add_secret failed for $STUB_DIR/$ev"; return; }
+  done
   log "stand-in: $(printf '%s' "$CAP" | grep -E '^stub: realm' | cut -c1-200)"
 
   # ── P1: auth configure with the stand-in's site file writes the D3 plan with the secret placeholder only ──
@@ -1357,10 +1404,13 @@ run_phase3() {
   [[ $rc -eq 0 && $rc2 -eq 0 && $rc3 -eq 0 && -f "$ED/auth/ui/runtime.yml" ]]; st=$?; ok_if P1 3 P "$st" "auth configure site.json exit $rc; plan ${plan#"$ED"/} shape (provider → krate first broker login; krate browser = cookie ALT 10, redirector ALT 20 → pingfederate, krate forms ALT 30 = password REQ 10 + krate otp CONDITIONAL 20; create-user-if-unique REQUIRED; browserFlow; 2 FORCE mappers): ${ev:-as planned}; placeholder only, none of the ${#SECRETS[@]} secret values"
 
   # ── P2: preflight in ping mode refuses a missing secret, a 600 PEM and an http endpoint; passes once they are right ──
-  pem="$ED/auth/keycloak/truststores/gate3-stand-in.crt"; cp "$STUB_DIR/stub.crt" "$pem"; chmod 644 "$pem"
+  pem="$ED/auth/keycloak/truststores/gate3-stand-in.crt"
+  cp "$STUB_DIR/stub.crt" "$pem" || { p3_all_fail "stand-in prelude: could not copy the stand-in PEM to $pem"; return; }
+  chmod 644 "$pem" || { p3_all_fail "stand-in prelude: could not chmod $pem"; return; }
   cap preflight_runtime; rc=$?; [[ $rc -ne 0 && "$CAP" == *PING_KEYCLOAK_CLIENT_SECRET* ]]; a=$?
   ev="secret missing: exit $rc ($(printf '%s' "$CAP" | grep -o -E 'PING_KEYCLOAK_CLIENT_SECRET is not set[^;]*' | head -1))"
-  set_env_raw PING_KEYCLOAK_CLIENT_SECRET "$(tr -d '\n' < "$STUB_DIR/.client-secret")"; collect_secrets  # the value travels through the environment, never argv
+  set_env_raw PING_KEYCLOAK_CLIENT_SECRET "$(tr -d '\n' < "$STUB_DIR/.client-secret")" || { p3_all_fail "stand-in prelude: set_env_raw PING_KEYCLOAK_CLIENT_SECRET failed"; return; }
+  collect_secrets || { p3_all_fail "stand-in prelude: collect_secrets failed"; return; }  # the value travels through the environment, never argv
   chmod 600 "$pem"; cap preflight_runtime; rc=$?; [[ $rc -ne 0 && "$CAP" == *"chmod 644"* ]]; b=$?
   ev="$ev; PEM 600: exit $rc ($(printf '%s' "$CAP" | grep -o -E 'must be world-readable[^:]*' | head -1))"; chmod 644 "$pem"
   cp "$plan" "$STATE/plan.saved"
@@ -1392,13 +1442,46 @@ EOF
   [[ $a -eq 0 && $rc -eq 0 && "$after" != "$kc2" && "$names" != "$sha2" && "$(docker exec "$after" printenv KRATE_TRUSTSTORE_SHA 2>/dev/null)" == "$names" ]] && journal_has ' apply recreated keycloak: truststores changed'; st=$?
   ok_if P4 3 P "$st" "PEM added: apply recreated Keycloak (${kc1:0:12} → ${kc2:0:12}), KRATE_TRUSTSTORE_SHA ${sha:-unset} → $sha2 in .env and the container; unchanged PEMs: second apply kept ${kc2:0:12}; a second PEM: recreated again (→ ${after:0:12}, sha $names, exit $rc); journal 'apply recreated keycloak: truststores changed'; Keycloak log: ${ev:-no truststore line found}"
 
-  # ── P5–P13: the brokered sign-ins (a background child, so an interrupt reaches it) ──
-  add_user gate3local --admin; local_pw="${TEMP_PW:-}"
-  add_user gate3clash --viewer
+  # ── P5–P13, P17, P19–P21: the brokered sign-ins (a background child, so an interrupt reaches it) ──
+  # gate3local and gate3clash are status-checked: a failure here is logged with the reason; it
+  # is not `p3_all_fail`-ed directly because the helper's own preconditions already FAIL exactly the
+  # rows that need the user — P11 (local_pw empty: "precondition: --local-user and a password in the
+  # environment are required") and P12 (user_id(gate3clash) absent: "precondition: local user
+  # gate3clash does not exist in the realm") — so failing them here too would double-record the id.
+  if add_user gate3local --admin; then
+    local_pw="${TEMP_PW:-}"
+  else
+    local_pw=""
+    log "run_phase3: add_user gate3local --admin failed; P11 will be recorded FAIL by the helper's own precondition check (no local password)"
+  fi
+  add_user gate3clash --viewer \
+    || log "run_phase3: add_user gate3clash --viewer failed; P12 will be recorded FAIL by the helper's own precondition check (local user gate3clash absent)"
+  # P19 (outage/recovery break-glass) and P21 (e-mail collision) each need a dedicated local user the
+  # helper does not otherwise have: gate3rec is a SECOND local administrator (separate from gate3local,
+  # which P11/P22 need un-enrolled), gate3mail is a local user carrying an e-mail address. Each creation
+  # is status-checked; a failure records FAIL for the one row that needs that user, with the reason, and
+  # the helper still runs for every other row WITHOUT that user's arguments — the helper then fails only
+  # its own precondition-checked row (P19 or P21) for the missing user, so the id is never recorded twice
+  # (`record` already FAILs a duplicate id as a BUG; relying on one source per id is simpler than racing
+  # both here and in the helper's own precondition check).
+  local rec_pw=""
+  local -a helper_user_args=()
+  if add_user gate3rec --admin; then
+    rec_pw="${TEMP_PW:-}"
+    helper_user_args+=(--recovery-user gate3rec --recovery-password-env GATE3_REC_PW)
+  else
+    log "run_phase3: add_user gate3rec --admin failed; P19 will be recorded FAIL by the helper's own precondition check (no --recovery-user/--recovery-password-env passed)"
+  fi
+  if add_user gate3mail --admin --email gate3mail@example.test; then
+    helper_user_args+=(--mail-user gate3mail --mail-user-email gate3mail@example.test)
+  else
+    log "run_phase3: add_user gate3mail --admin --email gate3mail@example.test failed; P21 will be recorded FAIL by the helper's own precondition check (no --mail-user/--mail-user-email passed)"
+  fi
   if [[ -f "$GATE_DIR/phase3_broker.py" ]]; then
-    GATE3_LOCAL_PW="$local_pw" python3 -I "$GATE_DIR/phase3_broker.py" --edition-dir "$ED" --base-url "$BASE" --project "$PROJECT" \
+    GATE3_LOCAL_PW="$local_pw" GATE3_REC_PW="$rec_pw" python3 -I "$GATE_DIR/phase3_broker.py" --edition-dir "$ED" --base-url "$BASE" --project "$PROJECT" \
       --stub-dir "$STUB_DIR" --stub-port "$STUB_PORT" --stub-script "$STUB" --local-user gate3local --local-password-env GATE3_LOCAL_PW \
-      --clash-user gate3clash > "$STATE/p.tsv" 2>>"$RAW" & CHILD=$!
+      --clash-user gate3clash "${helper_user_args[@]}" --nginx-image "$(envv NGINX_IMAGE)" --p20-window "${P20_WINDOW:-330}" \
+      > "$STATE/p.tsv" 2>>"$RAW" & CHILD=$!
     wait "$CHILD"; rc=$?; CHILD=""
     while IFS=$'\t' read -r id result evidence; do
       [[ "$id" =~ ^P[0-9]+$ ]] || continue
@@ -1407,6 +1490,12 @@ EOF
     done < "$STATE/p.tsv"
     log "phase3_broker.py exit=$rc"
   fi
+  # Every TOTP seed the P5-P13/P19-P21 rows helper caused stub_idp.sh to issue is a secret for the
+  # leak scan. A failure here does not `exit` the gate (every other Phase 3 row still runs),
+  # but `log` and continue is not enough for a secret left unregistered: the fact is recorded by
+  # failing the row that owns the base probes (P18, below) with loud evidence, via otp_seed_rc1.
+  p3_register_otp_seeds; otp_seed_rc1=$?
+  [[ $otp_seed_rc1 -eq 0 ]] || log "run_phase3: TOTP seeds from the P5-P13/P19-P21 rows could not be fully registered for the leak scan (exit $otp_seed_rc1); P18 will fail with this evidence"
 
   # ── P16: the client secret rotated at the IdP → sign-in fails until `identity rotate` carries the new value; the link survives ──
   login_probe() { python3 -I "$GATE_DIR/phase3_broker.py" --edition-dir "$ED" --base-url "$BASE" --project "$PROJECT" --stub-dir "$STUB_DIR" --stub-port "$STUB_PORT" --stub-script "$STUB" --login-probe "$1" 2>>"$RAW" | grep -E '^LOGIN' | cut -f2-; }
@@ -1436,11 +1525,38 @@ EOF
   # configuration (kcadm `update -f -` does not merge; IdentityProviderResource.updateIdpFromRep builds the model from
   # the representation). The same user then signs in, and the brokered users' federated-identity links are untouched
   # (the provider is updated in place, never removed). Every "absent" reading fails closed: a kcadm failure is a FAIL.
+  # The row also folds in the base IdP-MFA probes (OTP control and wrong code, a bogus authorization code, the
+  # IdP error callbacks): each must end without a Kafbat session, a realm user or a federated link.
   p18_user_ids() { kcadm_master get users -r krate -q username=ping-mfa -q exact=true --fields id --format csv --noquotes; }
   p18_events() { local out; out="$(kcadm_master get events -r krate -q type=IDENTITY_PROVIDER_LOGIN_ERROR -q max=200 --fields type,error --format csv --noquotes)" || return 1
     printf '%s\n' "$out" | grep -c 'identity_provider_login_failure' || true; }
   p18_clean() { local json; json="$(kcadm_master get identity-provider/instances/pingfederate -r krate)" || return 1
     [[ "$json" == *'"pingfederate"'* && "$json" != *filteredByClaim* && "$json" != *claimFilterName* && "$json" != *claimFilterValue* ]]; }
+  # Base IdP-MFA probes (OTP control/wrong-code, bogus authorization code, IdP error callbacks) that belong to
+  # this one row: run once, before the stance sequence below, and fold the single PASS/FAIL line into the same
+  # P18 verdict so the row stays ONE row (the static checker pins exactly one `ok_if P18 3 P` line). Every
+  # variable referenced here (GATE_DIR, ED, BASE, PROJECT, STUB_DIR, STUB_PORT, STUB) is read with a `:-`
+  # default: this block is also extracted verbatim and run against stubs that do not define most of them.
+  p18base_out="$(python3 -I "${GATE_DIR:-}/phase3_broker.py" --edition-dir "${ED:-}" --base-url "${BASE:-}" --project "${PROJECT:-}" \
+    --stub-dir "${STUB_DIR:-}" --stub-port "${STUB_PORT:-}" --stub-script "${STUB:-}" --p18-base ping-otp 2>>"$RAW")"; p18base_rc=$?
+  p18base_status="$(printf '%s\n' "$p18base_out" | grep '^P18BASE' | head -1 | cut -f2)"
+  p18base_evidence="$(printf '%s\n' "$p18base_out" | grep '^P18BASE' | head -1 | cut -f3-)"
+  if [[ "$p18base_status" == PASS ]]; then
+    m=0
+  else
+    m=1
+    [[ -n "$p18base_status" ]] || p18base_evidence="no P18BASE line (helper exit $p18base_rc)"
+  fi
+  # Register any TOTP seed the --p18-base helper itself caused stub_idp.sh to issue (ping-otp)
+  # is registered here too, after this call returns — both calls happen after their respective helper
+  # returned. A failure of EITHER call (the first call's otp_seed_rc1, carried from above, or this
+  # second call) fails P18 (m=1) with the leak-scan-relevant evidence, since P18 is the row that owns
+  # the base probes; this does not change p18base_status/p18base_evidence's own PASS/FAIL reporting.
+  p3_register_otp_seeds; otp_seed_rc2=$?
+  if [[ "${otp_seed_rc1:-0}" -ne 0 || "${otp_seed_rc2:-0}" -ne 0 ]]; then
+    m=1
+    p18base_evidence="${p18base_evidence:-base probes: $p18base_status}; TOTP seeds could not be registered for the leak scan"
+  fi
   before="$(login_probe ping-viewer)"  # pre-filter positive control: the opted-out plan still signs in
   [[ "$before" == ok* ]]; c=$?
   python3 -I - "$plan" <<'EOF' >/dev/null 2>>"$RAW"
@@ -1489,8 +1605,8 @@ EOF
   [[ "$after" == ok* ]]; l=$?
   user_uid="$(p18_user_ids | grep -o -E '[0-9a-f-]{36}' | head -1)"
   [[ -n "$user_uid" ]] && kcadm_master delete "users/$user_uid" -r krate >/dev/null 2>&1
-  [[ $a -eq 0 && $b -eq 0 && $c -eq 0 && $d -eq 0 && $e -eq 0 && $f -eq 0 && $g -eq 0 && $h -eq 0 && $w -eq 0 && $k -eq 0 && $l -eq 0 ]]; st=$?
-  ok_if P18 3 P "$st" "MFA stance (enforce-if-asserted): the opted-out plan brokers ping-viewer (${before%%; hops*}; pre-filter control); preflight refused the plan that states no MFA stance (exit $pf_rc: ${stance:-not phrased}); the claim filter (filteredByClaim=true, claimFilterName amr, claimFilterValue otp) applied via auth apply (exit $ap_rc; realm vs plan exit $rs_rc: ${ev:-identical}); fresh stand-in user ping-mfa (no realm user before: exit $e) refused: ${refused%%; hops*} (no realm user after: exit $f), IDENTITY_PROVIDER_LOGIN_ERROR(identity_provider_login_failure) events ${events_before:-?} → ${events_after:-?} (+1 and both below the 200-event read cap: exit $h); filter withdrawn by switching the site to the opt-out: auth apply exit $wd_rc printed 'provider updated' and not 'No changes' (exit $w), realm matches the plan (exit $rs2_rc), the live provider carries none of the three keys (exit $e2; both together: exit $k); the same user signs in right after (${after%%; hops*}), its realm user removed afterwards. Mechanism asserted at the stand-in, not yet observed live; the tenant's assertion policy is site work (site mfa_not_asserted today: MFA enforced at Ping only)"
+  [[ $a -eq 0 && $b -eq 0 && $c -eq 0 && $d -eq 0 && $e -eq 0 && $f -eq 0 && $g -eq 0 && $h -eq 0 && $w -eq 0 && $k -eq 0 && $l -eq 0 && $m -eq 0 ]]; st=$?
+  ok_if P18 3 P "$st" "MFA stance (enforce-if-asserted): the opted-out plan brokers ping-viewer (${before%%; hops*}; pre-filter control); preflight refused the plan that states no MFA stance (exit $pf_rc: ${stance:-not phrased}); the claim filter (filteredByClaim=true, claimFilterName amr, claimFilterValue otp) applied via auth apply (exit $ap_rc; realm vs plan exit $rs_rc: ${ev:-identical}); fresh stand-in user ping-mfa (no realm user before: exit $e) refused: ${refused%%; hops*} (no realm user after: exit $f), IDENTITY_PROVIDER_LOGIN_ERROR(identity_provider_login_failure) events ${events_before:-?} → ${events_after:-?} (+1 and both below the 200-event read cap: exit $h); filter withdrawn by switching the site to the opt-out: auth apply exit $wd_rc printed 'provider updated' and not 'No changes' (exit $w), realm matches the plan (exit $rs2_rc), the live provider carries none of the three keys (exit $e2; both together: exit $k); the same user signs in right after (${after%%; hops*}), its realm user removed afterwards. Mechanism asserted at the stand-in, not yet observed live; the tenant's assertion policy is site work (site mfa_not_asserted today: MFA enforced at Ping only); base IdP-MFA probes: ${p18base_evidence:-no evidence}"
 
   # ── P14: the plan removed + auth apply → provider, mappers and flows gone, browser flow rebound, local login on the default path ──
   jb="$(grep -c ' apply removed identity provider' "$JOURNAL" 2>/dev/null || true)"  # lines before P14's own apply: the term below needs a NEW line
@@ -2877,7 +2993,7 @@ run_phase4() { # slice: 4a|4b|4c
 }
 
 
-# ═══════════════════════════ Phase 5: Kafka authentication (KA0-KA15, Z5) ═══════════════════════════
+# ═══════════════════════════ Phase 5: Kafka authentication (KA0-KA16, Z5) ═══════════════════════════
 # Every row encodes what the recorded live run showed (harness/kafka-keycloak-oauth/live-mac-run-6e856e6/,
 # owner rule 11), never how a command "should" behave. The client rows run the pinned apache/kafka image's
 # own tools inside the proxy container's network namespace: there localhost:<port> is the nginx stream
@@ -2946,9 +3062,379 @@ p5_not_run() { # FROM_ID REASON: every slice row after FROM_ID (Z5 is the leak s
     [[ "$id" == Z5 ]] || record "$id" 5 KA NOT_RUN "$2"
   done
 }
+
+# KA16 — Phase 5: due-window DCR secret rotation and token-expiry continuity. ka16_row is called once from run_phase5,
+# after KA5 (it reuses the TLS-only client properties for its control) and before KA12 (which leaves oauth_ssl mode).
+#
+# Every expected output below was first observed on a running fixture, as for the other Phase 5 rows: nothing here is
+# written from how a command should behave. The row registers a
+# least-privilege DCR client with `krate kafka client register` under a shortened secret-rotation policy, runs a console
+# consumer and a console producer of the pinned Kafka image through the published EXTERNAL:SASL_SSL port with the
+# RotatingSecretLoginCallbackHandler of krate-kafka-oauth-client.jar for KA16_RECORDS x KA16_EVERY seconds, and asserts:
+# two login refreshes per JVM (two access tokens expired while it ran), exactly one secret rotation, automatic (no
+# `rotate` command) and inside the due window, every produced record consumed, no authentication failure in the broker
+# logs of the window (with a positive control of that grep afterwards), a fresh process accepted after the rotation.
+#
+# The gate scripts run `set -uo pipefail` WITHOUT errexit: every setup, mutation, probe and restoration command below is
+# status-checked (`|| return $?`, `|| { KA16_BAD=…; return 1; }`, or counted in ka16_restore). Runtime budget: about
+# 15 minutes (enable 45 s, register 20-45 s, run 663 s + 60 s consumer idle end, fresh processes, control, restore with
+# a second enable 45 s); the client loop is bounded by KA16_DEADLINE seconds of monotonic time.
+#
+# Uses from the runner: KRATE ED STATE RAW PROJECT P5_IMG P5_IDS P5_DIR (client-ssl-only.properties of KA5), cap p5_cap
+# p5_tool p5_started record ok_if log envv set_env_raw add_secret cid kcadm_master.
+
+KA16_RECORDS=330          # one record every KA16_EVERY s: 660 s of producing (observed: 663 s)
+KA16_EVERY=2
+KA16_LIFETIME=660         # KAFKA_CLIENT_SECRET_EXPIRATION_SECONDS during the row
+KA16_ROTATED=300          # KAFKA_CLIENT_SECRET_ROTATED_EXPIRATION_SECONDS
+KA16_REMAINING=330        # KAFKA_CLIENT_SECRET_REMAINING_ROTATION_SECONDS (a little wider than the client's window)
+KA16_WINDOW=300           # --rotation-window-seconds and --overlap-seconds of the client
+KA16_DEADLINE=900         # monotonic seconds the two clients may run (observed: 723 s)
+KA16_AUTHFAIL='Failed (re-)?authentication with|SaslAuthenticationException|invalid_token'
+KA16_CLIENT=""; KA16_TOPIC=""; KA16_GROUP=""; KA16_DIR=""; KA16_HOME=""; KA16_EXPORT_HOME=false
+KA16_EV=""; KA16_BAD=""; KA16_WHY=""; KA16_OLD=(); KA16_PIDS=(); KA16_TRUST=""; KA16_SINCE=""; KA16_UNTIL=""
+KA16_CHANGED=false; KA16_TOPIC_MADE=false; KA16_REGISTERED=false   # what the restore has to put back, set BEFORE each change
+
+ka16_mono() { # monotonic seconds (bash has no monotonic clock of its own)
+  python3 -c 'import time; print(int(time.monotonic()))'
+}
+
+ka16_krate() { # krate ARGS…: through cap; on a checkout the CLI is pointed at the runtime the row built
+  if $KA16_EXPORT_HOME; then KAFKA_OAUTH_CLIENT_HOME="$KA16_HOME" cap "$KRATE" "$@"; else cap "$KRATE" "$@"; fi
+}
+
+ka16_admin() { # TOOL ARGS…: a Kafka tool inside the first broker with the administrator's properties
+  local broker tool="$1"; shift
+  broker="$(cid "kafka-${P5_IDS[0]}")" || return $?
+  [[ -n "$broker" ]] || return 1
+  p5_cap docker exec "$broker" "/opt/kafka/bin/$tool" --bootstrap-server "kafka-${P5_IDS[0]}:9092" \
+    --command-config /mnt/shared/config/admin.properties "$@"
+}
+
+ka16_client() { # NAME -i|- SECONDS TOOL ARGS…: a Kafka tool of the pinned image in the proxy's network namespace, as this user
+  local name="$1" stdin="$2" secs="$3" tool="$4" proxy; shift 4
+  local -a in=()
+  [[ "$stdin" != -i ]] || in=(-i)
+  proxy="$(cid proxy)" || return $?
+  [[ -n "$proxy" ]] || return 1
+  docker run --rm ${in[@]+"${in[@]}"} --pull never --name "$name" --user "$(id -u):$(id -g)" --network "container:$proxy" \
+    --label "com.docker.compose.project=$PROJECT" --label krate.gate=phase5 \
+    -e "CLASSPATH=$KA16_HOME/krate-kafka-oauth-client.jar" -e LOG_DIR=/tmp/ka16-logs \
+    -e "KAFKA_LOG4J_OPTS=-Dlog4j.configuration=file:$KA16_DIR/client/log4j.properties" \
+    -v "$KA16_HOME/krate-kafka-oauth-client.jar:$KA16_HOME/krate-kafka-oauth-client.jar:ro" \
+    -v "$KA16_DIR/client:$KA16_DIR/client:ro" -v "$KA16_DIR/state:$KA16_DIR/state" \
+    -v "$KA16_TRUST:$KA16_TRUST:ro" -v "$ED/certs/kafka/ca.crt:$ED/certs/kafka/ca.crt:ro" \
+    "$P5_IMG" timeout "$secs" "/opt/kafka/bin/$tool" "$@"
+}
+
+ka16_field() { # KEY: one field of the status JSON in CAP
+  printf '%s' "$CAP" | python3 -c 'import json, sys
+value = json.loads(sys.stdin.read().strip().splitlines()[-1])[sys.argv[1]]
+print(str(value).lower() if isinstance(value, bool) else value)' "$1"
+}
+
+ka16_authfail() { # SINCE [UNTIL]: "<lines naming an authentication failure> <log lines>" over every broker; fails when a log cannot be read
+  local b id out hits=0 lines=0
+  local -a span=(--since "$1")
+  [[ -z "${2:-}" ]] || span+=(--until "$2")
+  for b in "${P5_IDS[@]}"; do
+    id="$(cid "kafka-$b")" || return $?
+    [[ -n "$id" ]] || return 1
+    out="$(docker logs "${span[@]}" "$id" 2>&1)" || return $?
+    hits=$((hits + $(printf '%s\n' "$out" | grep -c -E "$KA16_AUTHFAIL")))
+    lines=$((lines + $(printf '%s\n' "$out" | grep -c .)))
+  done
+  printf '%s %s\n' "$hits" "$lines"
+}
+
+ka16_runtime() { # jar + libs: the bundle's, else built from the checkout's sources; a missing prerequisite → KA16_WHY, status 1
+  local src="$ED/../kafka-oauth-client" tool major jar created
+  if [[ -f "$ED/kafka-oauth-client/krate-kafka-oauth-client.jar" && -f "$ED/kafka-oauth-client/libs/kafka-clients-3.9.1.jar" ]]; then
+    KA16_HOME="$(cd "$ED/kafka-oauth-client" && pwd -P)" || { KA16_WHY="cannot resolve $ED/kafka-oauth-client"; return 1; }
+    KA16_EXPORT_HOME=false
+    return 0
+  fi
+  [[ -f "$src/build.sh" ]] || { KA16_WHY="no bundled kafka-oauth-client/ beside the CLI and no kafka-oauth-client/build.sh in the checkout"; return 1; }
+  for tool in javac jar java python3; do
+    command -v "$tool" >/dev/null 2>&1 || { KA16_WHY="the checkout has no bundled jar and the host has no $tool to build and run krate-kafka-oauth-client.jar (JDK 17 or newer)"; return 1; }
+  done
+  major="$(java -version 2>&1 | awk -F '"' '/^(openjdk|java) version "/ {split($2, parts, "."); print parts[1]; exit}')" || major=""
+  [[ "$major" =~ ^[0-9]+$ && "$major" -ge 17 ]] || { KA16_WHY="the host java is '${major:-unreadable}', the CLI needs 17 or newer (kraft/krate kafka_client_java)"; return 1; }
+  KA16_HOME="$KA16_DIR/rt"; KA16_EXPORT_HOME=true
+  mkdir -p "$KA16_HOME/libs" || { KA16_BAD="cannot create $KA16_HOME/libs"; return 2; }
+  created="$(docker create --pull never --entrypoint /bin/true "$P5_IMG")" || { KA16_BAD="docker create from KAFKA_IMAGE failed"; return 2; }
+  for jar in kafka-clients-3.9.1.jar jackson-annotations-2.16.2.jar jackson-core-2.16.2.jar jackson-databind-2.16.2.jar; do
+    p5_cap docker cp "$created:/opt/kafka/libs/$jar" "$KA16_HOME/libs/$jar" || { KA16_BAD="docker cp $jar failed"; docker rm "$created" >/dev/null 2>&1; return 2; }
+  done
+  docker rm "$created" >/dev/null || { KA16_BAD="docker rm of the library container failed"; return 2; }
+  p5_cap bash "$src/build.sh" "$KA16_HOME/libs" "$KA16_HOME" || { KA16_BAD="kafka-oauth-client/build.sh failed"; return 2; }
+  [[ -f "$KA16_HOME/krate-kafka-oauth-client.jar" ]] || { KA16_BAD="build.sh left no jar"; return 2; }
+}
+
+ka16_policy() { # the shortened rotation policy, reconciled by `kafka auth enable` without a broker restart
+  local key started
+  KA16_OLD=()
+  for key in EXPIRATION ROTATED_EXPIRATION REMAINING_ROTATION; do KA16_OLD+=("$(envv "KAFKA_CLIENT_SECRET_${key}_SECONDS")"); done
+  started="$(p5_started)" || { KA16_BAD="cannot read the brokers' StartedAt"; return 1; }
+  [[ "$(wc -w <<< "$started")" -eq ${#P5_IDS[@]} ]] || { KA16_BAD="StartedAt read for $(wc -w <<< "$started") of ${#P5_IDS[@]} brokers"; return 1; }
+  KA16_CHANGED=true
+  set_env_raw KAFKA_CLIENT_SECRET_EXPIRATION_SECONDS "$KA16_LIFETIME" || { KA16_BAD="cannot write the policy keys to .env"; return 1; }
+  set_env_raw KAFKA_CLIENT_SECRET_ROTATED_EXPIRATION_SECONDS "$KA16_ROTATED" || { KA16_BAD="cannot write the policy keys to .env"; return 1; }
+  set_env_raw KAFKA_CLIENT_SECRET_REMAINING_ROTATION_SECONDS "$KA16_REMAINING" || { KA16_BAD="cannot write the policy keys to .env"; return 1; }
+  ka16_krate kafka auth enable || { KA16_BAD="kafka auth enable with the short policy exit $?"; return 1; }
+  [[ "$CAP" == *"secret-rotation policy reconciled"* ]] || { KA16_BAD="kafka auth enable did not print 'secret-rotation policy reconciled'"; return 1; }
+  [[ -n "$started" && "$(p5_started)" == "$started" ]] || { KA16_BAD="the brokers were restarted by the policy reconcile"; return 1; }
+  KA16_EV="policy $KA16_LIFETIME/$KA16_ROTATED/${KA16_REMAINING}s reconciled, brokers not restarted"
+}
+
+ka16_register() { # RF: the topic (administrator) and the due-window client; its secret and registration token join the leak scan
+  local rf="$1" left due expires value mode
+  KA16_TOPIC_MADE=true
+  ka16_admin kafka-topics.sh --create --topic "$KA16_TOPIC" --partitions 1 --replication-factor "$rf" || { KA16_BAD="topic create exit $?"; return 1; }
+  KA16_REGISTERED=true
+  ka16_krate kafka client register --state "$KA16_DIR/state/state.json" --client-id "$KA16_CLIENT" --access read-write \
+    --topic "$KA16_TOPIC" --group "$KA16_GROUP" --rotation-window-seconds "$KA16_WINDOW" --overlap-seconds "$KA16_WINDOW" \
+    || { KA16_BAD="krate kafka client register exit $?"; return 1; }
+  left="$(ka16_field seconds_until_expiry)" || { KA16_BAD="register printed no status JSON"; return 1; }
+  expires="$(ka16_field secret_expires_at)" || { KA16_BAD="register printed no status JSON"; return 1; }
+  due="$(ka16_field rotation_due_at)" || { KA16_BAD="register printed no status JSON"; return 1; }
+  [[ "$(ka16_field client_id)" == "$KA16_CLIENT" && "$(ka16_field rotation_due)" == false && "$(ka16_field pending)" == false ]] \
+    || { KA16_BAD="register status is not a fresh client: $CAP"; return 1; }
+  [[ "$left" -gt $((KA16_LIFETIME - 60)) && "$left" -le "$KA16_LIFETIME" && $((expires - due)) -eq "$KA16_WINDOW" ]] \
+    || { KA16_BAD="register status: seconds_until_expiry $left (policy $KA16_LIFETIME), window $((expires - due)) (asked $KA16_WINDOW)"; return 1; }
+  for value in "$KA16_DIR/state/state.json" "$KA16_DIR/state/state.json.lock"; do
+    mode="$(stat -c %a "$value" 2>/dev/null || stat -f %Lp "$value")" || { KA16_BAD="cannot stat $value"; return 1; }
+    [[ "$mode" == 600 ]] || { KA16_BAD="${value##*/} has mode $mode, not 600"; return 1; }
+  done
+  ka16_secrets || { KA16_BAD="cannot read the state file for the leak scan"; return 1; }
+  KA16_TRUST="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token_trust_pem"])' "$KA16_DIR/state/state.json")" \
+    || { KA16_BAD="cannot read token_trust_pem from the state file"; return 1; }
+  [[ -f "$KA16_TRUST" ]] || { KA16_BAD="the state file's token trust PEM is not a file"; return 1; }
+  KA16_EV="$KA16_EV; registered $KA16_CLIENT: secret expires in ${left}s, due window ${KA16_WINDOW}s, state 0600"
+}
+
+ka16_secrets() { # the client secret(s) and the registration token of the state file → the redaction set and the leak scan
+  local values value
+  [[ -f "$KA16_DIR/state/state.json" ]] || return 0
+  values="$(python3 -c 'import json, sys
+state = json.load(open(sys.argv[1]))
+for key in ("client_secret", "previous_client_secret", "registration_access_token"):
+    if state.get(key):
+        print(state[key])' "$KA16_DIR/state/state.json")" || return $?
+  [[ -n "$values" ]] || return 1
+  while IFS= read -r value; do
+    add_secret "$value" || return $?
+  done <<< "$values"
+}
+
+ka16_run() { # BOOT: consumer and producer for KA16_RECORDS x KA16_EVERY s, the status sampled every 10 s; no rotate command anywhere
+  local boot="$1" start now rc i consumer="${PROJECT}-gate5-ka16-consumer" producer="${PROJECT}-gate5-ka16-producer"
+  local props="$KA16_DIR/client/client.properties"
+  : > "$KA16_DIR/timeline.txt" || { KA16_BAD="cannot write under $KA16_DIR"; return 1; }
+  KA16_SINCE="$(date -u +%FT%TZ)"
+  ka16_client "$consumer" - "$KA16_DEADLINE" kafka-console-consumer.sh --bootstrap-server "$boot" --consumer.config "$props" \
+    --topic "$KA16_TOPIC" --group "$KA16_GROUP" --from-beginning --timeout-ms 60000 \
+    --property print.key=true --property print.offset=true --property print.partition=true --property print.timestamp=true \
+    > "$KA16_DIR/consumer.out" 2> "$KA16_DIR/consumer.err" &
+  KA16_PIDS=("$!")
+  ( i=0; while [[ $i -lt $KA16_RECORDS ]]; do i=$((i+1)); printf 'k%04d:seq-%04d\n' "$i" "$i"; sleep "$KA16_EVERY"; done ) \
+    | ka16_client "$producer" -i "$KA16_DEADLINE" kafka-console-producer.sh --bootstrap-server "$boot" --producer.config "$props" \
+        --topic "$KA16_TOPIC" --property parse.key=true --property key.separator=: > "$KA16_DIR/producer.out" 2> "$KA16_DIR/producer.err" &
+  KA16_PIDS+=("$!")
+  start="$(ka16_mono)" || { KA16_BAD="no monotonic clock (python3)"; return 1; }
+  while kill -0 "${KA16_PIDS[0]}" 2>/dev/null || kill -0 "${KA16_PIDS[1]}" 2>/dev/null; do
+    now="$(ka16_mono)" || { KA16_BAD="no monotonic clock (python3)"; return 1; }
+    if (( now - start > KA16_DEADLINE )); then KA16_BAD="the clients were still running after ${KA16_DEADLINE}s"; return 1; fi
+    ka16_krate kafka client status --state "$KA16_DIR/state/state.json" || { KA16_BAD="krate kafka client status exit $? during the run"; return 1; }
+    printf '%s %s\n' "$(date -u +%s)" "$(printf '%s' "$CAP" | tail -1)" >> "$KA16_DIR/timeline.txt" || { KA16_BAD="cannot write the status timeline"; return 1; }
+    sleep 10
+  done
+  wait "${KA16_PIDS[1]}"; rc=$?
+  [[ $rc -eq 0 ]] || { KA16_BAD="the producer ended with exit $rc"; return 1; }
+  wait "${KA16_PIDS[0]}"; rc=$?
+  [[ $rc -eq 0 ]] || { KA16_BAD="the consumer ended with exit $rc"; return 1; }
+  KA16_PIDS=()
+  KA16_UNTIL="$(date -u +%FT%TZ)"
+  now="$(ka16_mono)" || { KA16_BAD="no monotonic clock (python3)"; return 1; }
+  KA16_EV="$KA16_EV; consumer and producer ran $((now - start))s on $boot, both exit 0"
+}
+
+ka16_verdict() { # timeline, consumer output and client logs → one line of evidence; status 1 with KA16_BAD when an assertion fails
+  local out
+  out="$(python3 - "$KA16_DIR" "$KA16_RECORDS" "$KA16_LIFETIME" <<'PY'
+import json
+import os
+import re
+import sys
+
+folder, wanted, lifetime = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+bad, notes = [], []
+prev, rotations, errors, samples = None, [], set(), 0
+with open(os.path.join(folder, 'timeline.txt'), encoding='utf-8') as handle:
+    for line in handle:
+        stamp, _, text = line.strip().partition(' ')
+        status = json.loads(text)
+        samples += 1
+        errors.add(status['last_rotation_error'])
+        if prev and status['secret_expires_at'] != prev['secret_expires_at']:
+            at = status['secret_expires_at'] - lifetime
+            rotations.append((at - prev['rotation_due_at'], prev['secret_expires_at'] - at,
+                              prev['rotation_due_at'] <= at < prev['secret_expires_at'], status['pending'],
+                              status['previous_valid_until'] == prev['secret_expires_at'] or int(stamp) >= prev['secret_expires_at']))
+        prev = status
+if errors != {''}:
+    bad.append('last_rotation_error was %s' % sorted(errors))
+if len(rotations) != 1:
+    bad.append('%d secret rotations in %d status samples (1 expected)' % (len(rotations), samples))
+for after, before, inside, pending, previous in rotations:
+    notes.append('1 automatic rotation, %ds after the due window opened and %ds before the old secret expired' % (after, before))
+    if not inside or pending or not previous:
+        bad.append('rotation inside the due window=%s pending=%s previous secret kept=%s' % (inside, pending, previous))
+keys = []
+with open(os.path.join(folder, 'consumer.out'), encoding='utf-8') as handle:
+    for line in handle:
+        parts = line.rstrip('\n').split('\t')
+        if len(parts) == 5:
+            keys.append(parts[3])
+want = ['k%04d' % i for i in range(1, wanted + 1)]
+missing = [key for key in want if key not in set(keys)]
+notes.append('produced %d, consumed %d, missing %d, duplicates %d' % (wanted, len(keys), len(missing), len(keys) - len(set(keys))))
+if missing or set(keys) - set(want):
+    bad.append('records missing %s, unexpected %d' % (missing[:5], len(set(keys) - set(want))))
+for name in ('consumer', 'producer'):
+    with open(os.path.join(folder, name + '.err'), encoding='utf-8', errors='replace') as handle:
+        log = handle.read()
+    relogins = log.count('Initiating re-login')
+    tokens = re.findall(r'Expiring credential valid from .*? to \w+ \w+ \d+ (\d\d:\d\d:\d\d)', log)
+    notes.append('%s: %d re-logins, token exp %s' % (name, relogins, ' '.join(tokens)))
+    if relogins < 2 or len(tokens) < 3:
+        bad.append('%s refreshed its token %d times (2 expected)' % (name, relogins))
+    trouble = [row for row in log.splitlines()
+               if re.search(r'SaslAuthenticationException|LoginException|Token endpoint|Client secret expired|DCR |\] ERROR ', row)
+               and 'terminating consumer process' not in row]
+    if trouble:
+        bad.append('%s log: %s' % (name, trouble[0][:160]))
+print('BAD ' + '; '.join(bad) if bad else 'OK')
+print('; '.join(notes))
+PY
+)" || { KA16_BAD="the verdict of the run could not be computed"; return 1; }
+  KA16_EV="$KA16_EV; $(printf '%s\n' "$out" | sed -n 2p)"
+  [[ "$(printf '%s\n' "$out" | sed -n 1p)" == OK ]] || { KA16_BAD="$(printf '%s\n' "$out" | sed -n 1p)"; return 1; }
+}
+
+ka16_brokers() { # BOOT: no authentication failure in the window; a fresh producer and consumer after the rotation; the grep's control
+  local boot="$1" counted hits lines control attempt=0 props="$KA16_DIR/client/client.properties"
+  counted="$(ka16_authfail "$KA16_SINCE" "$KA16_UNTIL")" || { KA16_BAD="a broker log could not be read for the window"; return 1; }
+  read -r hits lines <<< "$counted"
+  [[ "$hits" == 0 && "$lines" -gt 0 ]] || { KA16_BAD="$hits broker log lines name an authentication failure in the window ($lines log lines read)"; return 1; }
+  printf 'k9999:seq-9999\n' | ka16_client "${PROJECT}-gate5-ka16-fresh-producer" -i 60 kafka-console-producer.sh --bootstrap-server "$boot" \
+    --producer.config "$props" --topic "$KA16_TOPIC" --property parse.key=true --property key.separator=: >> "$RAW" 2>&1 \
+    || { KA16_BAD="the fresh producer after the rotation exit $?"; return 1; }
+  CAP="$(ka16_client "${PROJECT}-gate5-ka16-fresh-consumer" - 90 kafka-console-consumer.sh --bootstrap-server "$boot" --consumer.config "$props" \
+    --topic "$KA16_TOPIC" --group "$KA16_GROUP" --max-messages 1 --timeout-ms 30000 --property print.key=true --property print.offset=true 2>&1)" \
+    || { printf '%s\n' "$CAP" >> "$RAW"; KA16_BAD="the fresh consumer after the rotation exit $?"; return 1; }
+  printf '%s\n' "$CAP" >> "$RAW"
+  [[ "$CAP" == *k9999* && "$CAP" == *"Processed a total of 1 messages"* ]] || { KA16_BAD="the fresh consumer did not read k9999"; return 1; }
+  ka16_krate kafka client status --state "$KA16_DIR/state/state.json" || { KA16_BAD="krate kafka client status exit $? after the run"; return 1; }
+  [[ "$(ka16_field rotation_due)" == false && "$(ka16_field last_rotation_error)" == "" ]] || { KA16_BAD="status after the run: $CAP"; return 1; }
+  ka16_secrets || { KA16_BAD="cannot read the state file for the leak scan"; return 1; }
+  # The positive control of the grep, after the window and counted apart: TLS without SASL (the KA5 shape) is refused by
+  # the broker itself, so its log must gain a line the pattern matches (a wrong client secret would not do: Keycloak
+  # answers 401 and no SASL exchange reaches a broker). The broker writes the line when it closes the connection: polled.
+  control="$(date -u +%FT%TZ)"
+  p5_tool kafka-broker-api-versions.sh --bootstrap-server "$boot" --command-config /gate/client-ssl-only.properties \
+    && { KA16_BAD="the control (TLS without SASL) was accepted"; return 1; }
+  counted="0 0"
+  while [[ $attempt -lt 10 ]]; do
+    attempt=$((attempt+1))
+    counted="$(ka16_authfail "$control")" || { KA16_BAD="a broker log could not be read for the control"; return 1; }
+    [[ "${counted%% *}" -lt 1 ]] || break
+    sleep 1
+  done
+  [[ "${counted%% *}" -ge 1 ]] || { KA16_BAD="the control (TLS without SASL) left no line the authentication-failure grep matches within ${attempt}s"; return 1; }
+  KA16_EV="$KA16_EV; broker logs in the window: 0 authentication failures in $lines lines (control afterwards: ${counted%% *}); fresh producer and consumer after the rotation read k9999"
+}
+
+ka16_restore() { # put back everything the row changed; every step is attempted; prints nothing, returns the number of failed steps
+  local failed=0 name id key i=0
+  local -a acl=(kafka-acls.sh --remove --force --allow-principal "User:service-account-$KA16_CLIENT" --resource-pattern-type literal)
+  for name in "${KA16_PIDS[@]}"; do   # a client that is still running (the row stopped early): gone or not, the container removal below decides
+    kill "$name" 2>/dev/null || true
+    wait "$name" 2>/dev/null || true
+  done
+  KA16_PIDS=()
+  for name in consumer producer fresh-producer fresh-consumer; do
+    id="$(docker ps -aq --filter "name=^${PROJECT}-gate5-ka16-${name}\$")" || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: docker ps failed"; continue; }
+    [[ -z "$id" ]] || docker rm -f "$id" >/dev/null || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: client container $name not removed"; }
+  done
+  ka16_secrets || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: state file unreadable for the leak scan"; }
+  if $KA16_REGISTERED; then   # the grants of `register` (sso/operations.sh kafka_client_grant_acls), then the realm client
+    ka16_admin "${acl[@]}" --operation Describe --operation Read --operation Write --topic "$KA16_TOPIC" || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: topic ACL not removed"; }
+    ka16_admin "${acl[@]}" --operation Read --group "$KA16_GROUP" || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: group ACL not removed"; }
+    ka16_admin "${acl[@]}" --operation IdempotentWrite --cluster || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: cluster ACL not removed"; }
+    id="$(kcadm_master get clients -r krate -q "clientId=$KA16_CLIENT" --fields id --format csv --noquotes)" \
+      || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: Keycloak client lookup failed"; id=""; }
+    id="${id%%$'\n'*}"
+    [[ -z "$id" ]] || kcadm_master delete "clients/$id" -r krate || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: Keycloak client $KA16_CLIENT not deleted"; }
+    KA16_REGISTERED=false
+  fi
+  if $KA16_TOPIC_MADE; then
+    ka16_admin kafka-topics.sh --delete --if-exists --topic "$KA16_TOPIC" || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: topic not deleted"; }
+    KA16_TOPIC_MADE=false
+  fi
+  if $KA16_CHANGED; then
+    for key in EXPIRATION ROTATED_EXPIRATION REMAINING_ROTATION; do
+      set_env_raw "KAFKA_CLIENT_SECRET_${key}_SECONDS" "${KA16_OLD[$i]}" || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: KAFKA_CLIENT_SECRET_${key}_SECONDS not written back"; }
+      i=$((i+1))
+    done
+    ka16_krate kafka auth enable || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: kafka auth enable (policy back) exit $?"; }
+    KA16_CHANGED=false
+  fi
+  rm -rf "$KA16_DIR" || { failed=$((failed+1)); KA16_BAD="$KA16_BAD; restore: $KA16_DIR not removed"; }
+  return "$failed"
+}
+
+ka16_steps() { # BOOT RF: the row's steps in order; the first failing one ends it (KA16_BAD names it)
+  ka16_policy || return $?
+  ka16_register "$2" || return $?
+  ka16_run "$1" || return $?
+  ka16_verdict || return $?
+  ka16_brokers "$1" || return $?
+}
+
+ka16_row() { # BOOT RF: records KA16 exactly once (PASS, FAIL, or NOT_RUN for a missing build prerequisite) and always restores
+  local boot="$1" rf="$2" rc tag restored="restored: client, ACLs, topic, policy keys, state directory"
+  tag="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')" || tag=""
+  [[ -n "$tag" ]] || { record KA16 5 KA FAIL "no random suffix for the row's client and topic names"; return 0; }
+  KA16_CLIENT="gate5-ka16-$tag"; KA16_TOPIC="gate5-ka16-$tag"; KA16_GROUP="gate5-ka16-$tag"
+  KA16_EV=""; KA16_BAD=""; KA16_WHY=""; KA16_PIDS=(); KA16_OLD=(); KA16_SINCE=""; KA16_UNTIL=""
+  KA16_CHANGED=false; KA16_TOPIC_MADE=false; KA16_REGISTERED=false
+  KA16_DIR="$(cd "$STATE" && pwd -P)/p5-ka16" || { record KA16 5 KA FAIL "cannot resolve the state directory $STATE"; return 0; }
+  (umask 077 && mkdir -p "$KA16_DIR/state" "$KA16_DIR/client" && chmod 700 "$KA16_DIR" "$KA16_DIR/state" "$KA16_DIR/client" \
+    && printf '%s\n' 'log4j.rootLogger=WARN, stderr' 'log4j.appender.stderr=org.apache.log4j.ConsoleAppender' \
+         'log4j.appender.stderr.layout=org.apache.log4j.PatternLayout' 'log4j.appender.stderr.layout.ConversionPattern=[%d] %p %m (%c)%n' \
+         'log4j.appender.stderr.Target=System.err' 'log4j.logger.org.apache.kafka.common.security.oauthbearer.internals.expiring=INFO' \
+         > "$KA16_DIR/client/log4j.properties" \
+    && printf '%s\n' 'security.protocol=SASL_SSL' 'sasl.mechanism=OAUTHBEARER' \
+         'sasl.login.callback.handler.class=com.krate.kafka.oauth.RotatingSecretLoginCallbackHandler' \
+         "sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required credentialStateFile=\"$KA16_DIR/state/state.json\";" \
+         'ssl.truststore.type=PEM' "ssl.truststore.location=$ED/certs/kafka/ca.crt" > "$KA16_DIR/client/client.properties") \
+    || { rm -rf "$KA16_DIR"; record KA16 5 KA FAIL "cannot write the client files under $KA16_DIR"; return 0; }
+  ka16_runtime; rc=$?
+  if [[ $rc -eq 1 ]]; then
+    rm -rf "$KA16_DIR" || log "KA16: $KA16_DIR not removed"
+    record KA16 5 KA NOT_RUN "$KA16_WHY"
+    return 0
+  fi
+  [[ $rc -ne 0 ]] || { ka16_steps "$boot" "$rf"; rc=$?; }
+  ka16_restore || { rc=1; restored="RESTORE INCOMPLETE"; }
+  [[ $rc -eq 0 && -z "$KA16_BAD" ]]
+  ok_if KA16 5 KA "$?" "${KA16_BAD:+FAILED: ${KA16_BAD#; } | }${KA16_EV#; }${KA16_EV:+; }$restored"
+}
+
 run_phase5() { # Phase 5: Kafka authentication in oauth_ssl mode (a localhost run, after REQUIRED_P1)
   local id rc st ev b p w n rf boot serial0 serial1 started0 started1 attempt hits norm jar body
-  section "Phase 5: Kafka authentication (KA0-KA15): enable, the client matrix through the published ports, renew-tls, disable"
+  section "Phase 5: Kafka authentication (KA0-KA16): enable, the client matrix through the published ports, renew-tls, disable"
   p5_brokers; n=${#P5_IDS[@]}
   if [[ $n -eq 0 ]]; then
     for id in "${REQUIRED_P5[@]}"; do [[ "$id" == Z5 ]] || record "$id" 5 KA NOT_RUN "no KAFKA_BROKER_<id>_PORT in the fixture .env: the edition publishes no Kafka port"; done
@@ -3142,6 +3628,17 @@ r = json.load(sys.stdin)["data"]["result"]; print(len(r))' 2>/dev/null)"
   while [[ $attempt -lt 2 && $rc -ne 0 ]]; do attempt=$((attempt+1)); p5_tool kafka-broker-api-versions.sh --bootstrap-server "$boot" --command-config /gate/client-ui.properties; rc=$?; done
   [[ $rc -eq 0 ]] || st=1
   ok_if KA11 5 KA "$st" "$ev; brokers StartedAt unchanged: $([[ -n "$started0" && "$started0" == "$started1" ]] && echo yes || echo no); client after renewal exit=$rc"
+
+  # KA16: a least-privilege DCR client under a short secret-rotation policy; console consumer and producer with the
+  # RotatingSecretLoginCallbackHandler through the published SASL_SSL port across two token expiries and one automatic
+  # secret rotation inside the due window; no record lost, no broker authentication failure.
+  # KA11's live renew-tls reloaded keystores in place without updating KRATE_KAFKA_AUTH_SHA in .env; sync the
+  # rendered SHA first so KA16's policy-only enable tests policy reconciliation alone without inheriting KA11's drift.
+  if ! cap "$KRATE" kafka auth enable; then
+    record KA16 5 KA FAIL "pre-KA16 kafka auth enable after KA11 renew-tls failed"
+  else
+    ka16_row "$boot" "$rf"
+  fi
 
   # KA12: disable returns to local (PLAINTEXT), the brokers come back healthy, a client without any configuration reads the same records (46-auth-disable.txt).
   cap "$KRATE" kafka auth disable; rc=$?
@@ -3667,7 +4164,7 @@ case "$PHASE" in
   # the Phase 4 stories are X3/X4 under --public-host); the slice's own leak rows
   # are Z4a/Z4b.
   4a|4b|4c) run_phase1; leak_scan Z1 1; run_phase4 "$PHASE" ;;
-  # Phase 5: the Kafka authentication slice runs REQUIRED_P1 (with its Z1 scan), then KA0-KA15 and its own leak row Z5.
+  # Phase 5: the Kafka authentication slice runs REQUIRED_P1 (with its Z1 scan), then KA0-KA16 and its own leak row Z5.
   5) run_phase1; leak_scan Z1 1; run_phase5; leak_scan Z5 5 ;;
 esac
 airgap_after_rows
