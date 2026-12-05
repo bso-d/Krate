@@ -129,7 +129,8 @@ offline-check:
 
 identity-check:
 >bash scripts/check-epc-storage.sh
->python3 scripts/check-identity.py
+>python3 -B scripts/check-identity.py
+>python3 -B scripts/check-wave1-regression.py
 
 studio-operator-check:
 >python3 -B scripts/check-studio-operator.py

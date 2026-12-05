@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Static checks for the Krate identity foundation (templates, realm plan, Compose, CLI parity)."""
+import argparse
 import configparser
 import contextlib
 import hashlib
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'sso'))
@@ -1030,7 +1032,8 @@ def check_gate_scripts(checks):
         except module.Outcome as outcome:
             e(outcome.status == 'NOT_RUN', f'a missing {attr} is NOT_RUN with a reason; got {outcome.status}')
     e(isinstance(module.Gate.__dict__['follow'], staticmethod), 'Gate.follow is static (no self)')
-    e(set(module.CASES) == {f'K{i}' for i in range(1, 27)} | {'K31', 'K32'}, f'CASES are K1-K26, K31, K32; got {module.CASES}')
+    e(set(module.CASES) == {f'K{i}' for i in range(1, 27)} | {'K31', 'K32', 'K35', 'K36'},
+      f'CASES are K1-K26, K31, K32, K35, K36; got {module.CASES}')
 
     # phase3_broker.Gate.create_topic must check the cleanup DELETE's status, not just fire it (PR41 review 3,
     # scripts/gate/phase3_broker.py:288): a 200 create with a failed DELETE has to FAIL naming the status, a
@@ -1221,9 +1224,9 @@ def check_gate_scripts(checks):
                 '| W7 | runner (Mac vantage only; J7 pattern) | the firewall state'):
         e(row in guide, f'the guide carries the W-row ({row[2:20]}...); its text must match the code')
     # Phase 5 (Kafka authentication): the inventory, its rows in the guide, the localhost contract, and the slice's shape.
-    p5_ids = ('KA0', 'KA1', 'KA2', 'KA3', 'KA4', 'KA15', 'KA5', 'KA6', 'KA7', 'KA8', 'KA9', 'KA10', 'KA11', 'KA12', 'KA13', 'KA14', 'Z5')
+    p5_ids = ('KA0', 'KA1', 'KA2', 'KA3', 'KA4', 'KA15', 'KA5', 'KA6', 'KA7', 'KA8', 'KA9', 'KA10', 'KA11', 'KA16', 'KA12', 'KA13', 'KA14', 'Z5')
     e('REQUIRED_P5=(' + ' '.join(p5_ids) + ')' in runner_text,
-      'the runner declares REQUIRED_P5 with KA0-KA15 and the leak row Z5')
+      'the runner declares REQUIRED_P5 with KA0-KA16 and the leak row Z5')
     e(runner_text.count('"$ED/auth/kafka/oauth_ssl" "$ED/auth/kafka/ca" "$MON_DIR/.env"; do') == 2,
       'the runner wipes the generated Kafka auth material (auth/kafka/oauth_ssl, auth/kafka/ca) with the fixture state, in fixture_reset and in teardown')
     e('5) run_phase1; leak_scan Z1 1; run_phase5; leak_scan Z5 5 ;;' in runner_text,
@@ -8221,12 +8224,37 @@ elif cmd == 'idp':
     if 'idp_get_fails' in INJ or live() is None:
         sys.exit(1)
     print(json.dumps(live(), indent=2))
+elif cmd == 'p18base':
+    # The base IdP-MFA probes the helper's --p18-base mode performs; the block only reads the
+    # PASS/FAIL of the line, so the stub stands for the helper's own assertions and each injection
+    # breaks one of them.
+    if 'p18base_no_line' not in INJ:
+        facts = (
+            ('O9 control (the correct OTP signs in and lands in Kafbat)', 'p18base_control_fails'),
+            ('O10 wrong OTP refused again at the OTP form with no Kafbat session, no realm user and the '
+             'stand-in LOGIN_ERROR invalid_user_credentials', 'p18base_wrong_otp_lands'),
+            ('O11 bogus code 502 at the broker endpoint with the token-endpoint status=400 logged',
+             'p18base_bogus_not_502'),
+            ('O12/O13 IdP error callbacks answer the local form, never Kafbat, with no KEYCLOAK_IDENTITY '
+             'cookie, users/count unchanged and no success event', 'p18base_error_lands'),
+        )
+        broken = [label for label, injection in facts if injection in INJ]
+        if broken:
+            print('P18BASE\tFAIL\tbase probes: ' + '; '.join(broken) + ' did not pass')
+        else:
+            print('P18BASE\tPASS\tO9 control ok; O10 wrong OTP refused again at the OTP form (Invalid '
+                  'authenticator code), /api/clusters 302, no realm user, stand-in LOGIN_ERROR '
+                  'invalid_user_credentials; O11 bogus code 502 at the broker endpoint with the token-endpoint '
+                  'status=400 logged; O12/O13 access_denied and server_error answer the local form '
+                  '(kc-form-login, #kc-idp-fallback-warning), no Kafbat callback, no KEYCLOAK_IDENTITY, '
+                  'users/count unchanged, no success event')
 elif cmd == 'delete-users':
     open(S + '/users', 'w').write('')
 '''
 
 P18_DRIVER = r'''set -uo pipefail
 S="$1"; export S
+GATE_DIR="$S"; export GATE_DIR  # the block calls "$GATE_DIR/phase3_broker.py" for the base probes
 plan="$S/pingfederate-idp.json"; RAW="$S/raw.log"; : > "$RAW"; STATE="$S/st"; PROJECT=stubproj; STUB_DIR="$S"; KRATE="$S/krate-stub"; STUB="$S/stub-stub"
 mkdir -p "$STATE"; cp "$S/plan.optout.json" "$plan"; cp "$plan" "$STATE/plan.saved"
 python3 -I -B "$S/model.py" seed "$plan"
@@ -8248,9 +8276,18 @@ kcadm_master() {
 printf '#!/usr/bin/env bash\n[[ "$1 $2" == "auth apply" ]] || exit 2\nexec python3 -I -B "$S/model.py" apply "$S/pingfederate-idp.json"\n' > "$KRATE"
 printf '#!/usr/bin/env bash\n[[ "${INJECT:-}" == *adduser_fails* ]] && { echo "stub: could not create stub user"; exit 1; }\nexit 0\n' > "$STUB"
 chmod +x "$KRATE" "$STUB"
+printf '%s\n' \
+  'import os, runpy, sys' \
+  'sys.dont_write_bytecode = True  # python3 -I -E ignores PYTHONDONTWRITEBYTECODE; the stub must not write .pyc next to the product' \
+  'here = os.path.dirname(os.path.abspath(__file__))' \
+  'sys.argv = [os.path.join(here, "model.py"), "p18base"]' \
+  'runpy.run_path(sys.argv[0], run_name="__main__")' > "$S/phase3_broker.py"
+p3_register_otp_seeds() { [[ "${INJECT:-}" == *otp_seed_rc2_fails* ]] && return 1; return 0; }
 ok_if() { if [[ "$4" == 0 ]]; then echo "RESULT $1 PASS"; else echo "RESULT $1 FAIL"; fi; echo "EVIDENCE ${5:0:600}"; }
 run() {
 @@LOCALS@@
+otp_seed_rc1=0  # the first seed-registration call runs in run_phase3, outside the extracted block
+[[ "${INJECT:-}" == *otp_seed_rc1_fails* ]] && otp_seed_rc1=1
   plan="$S/pingfederate-idp.json"
 @@BLOCK@@
 }
@@ -8274,6 +8311,13 @@ P18_INJECTIONS = (
     ('withdraw_keys_stay', 'k: the live provider must lose the three keys'),
     ('idp_get_fails', 'k: a failing provider read is a failure'),
     ('relogin_fails', 'l: the same user must sign in after the withdrawal'),
+    ('p18base_control_fails', 'n: the base OTP control must sign in'),
+    ('p18base_wrong_otp_lands', 'n: a wrong OTP must be refused again at the OTP form (no session, no realm user)'),
+    ('p18base_bogus_not_502', 'n: a bogus code must end 502 with the token-endpoint 400 logged'),
+    ('p18base_error_lands', 'n: an IdP error callback must not reach Kafbat (no session, no success event)'),
+    ('p18base_no_line', 'n: a helper that prints no P18BASE line is a failure'),
+    ('otp_seed_rc1_fails', 'n: the first TOTP-seed registration call (run_phase3, before P16) must succeed'),
+    ('otp_seed_rc2_fails', 'n: the TOTP seeds the base probes issue must register for the leak scan'),
     ('f1_bug', 'w/k/l: the reconcile that compares only planned keys (the F1 defect) must fail the row'),
 )
 
@@ -8311,6 +8355,9 @@ def check_p18_logic(checks):
         return outcome.stdout, outcome.stderr, outcome.returncode
     out, err, rc = run('')
     e('RESULT P18 PASS' in out, f'check_p18_logic: the happy path of the P18 block must PASS against the stubs; got {out.strip()[-500:]!r} {err.strip()[-300:]!r}')
+    missing = [line for line in err.splitlines() if re.search(r'command not found|unbound variable', line)]
+    e(not missing, 'check_p18_logic: the P18 stub driver must define every helper and variable the extracted block reads '
+                   f'(when the block starts reading another one, stub it in P18_DRIVER); got {missing[:3]}')
     e(not any(secret in out + err for secret in ALL_SECRETS), 'check_p18_logic: the P18 stub run must not print a secret')
     for inject, why in P18_INJECTIONS:
         out, err, rc = run(inject)
@@ -8484,8 +8531,9 @@ def check_mfa_docs(checks):
     e('gate row P18 tests' not in flat and '(gate row P18)' not in flat, 'dual-login.md must not cite gate row P18 as proof of a behavior the row has not yet shown live')
     gate = (ROOT / 'sso/guides/identity-gate.md').read_text()
     row = next((line for line in gate.splitlines() if line.startswith('| P18 |')), '')
-    e('not yet observed on a live fixture' in row and 'not yet been observed on a live fixture' in ' '.join(gate.split()),
-      'identity-gate.md must state that P18 has not yet been observed on a live fixture')
+    e('walked by hand on a live fixture; no candidate-bound gate receipt yet' in row
+      and 'A gate receipt bound to a candidate commit does not exist for it yet.' in ' '.join(gate.split()),
+      'identity-gate.md must say that P18 was walked by hand on a live fixture and that no candidate-bound gate receipt exists for it')
     e('no Kafbat `SESSION` cookie' not in row and '(`ok`, session, realm user)' not in row,
       'the identity-gate.md P18 row must not claim a Kafbat session or a realm user it does not measure')
     for needle in ('provider updated', 'Identity provider pingfederate: No changes', 'both counts below the 200-event read cap'):
@@ -8537,19 +8585,24 @@ def check_mfa_docs(checks):
       "P14's journal term must compare the line count after its own apply with the count taken before it")
 
     # The row's wiring and the guide's counts (carried over from round 1; the inventory arithmetic is derived from the runner's arrays).
-    e('P18' in runner and re.search(r'^REQUIRED_P3=\(.*\bP18\b.*\)$', runner, re.M) is not None, 'the runner inventory REQUIRED_P3 must carry P18')
-    for pid in ('P22', 'P23', 'P24', 'P25', 'P26', 'P27'):
-        e(pid in runner and re.search(rf'^REQUIRED_P3=\(.*\b{pid}\b.*\)$', runner, re.M) is not None,
+    for pid in ('P17', 'P18', 'P19', 'P20', 'P21', 'P22', 'P23', 'P24', 'P25', 'P26', 'P27'):
+        e(re.search(rf'^REQUIRED_P3=\(.*\b{pid}\b.*\)$', runner, re.M) is not None,
           f'the runner inventory REQUIRED_P3 must carry {pid}')
     e(len([line for line in runner.splitlines() if line.startswith('  ok_if P18 3 P')]) == 1, 'the runner must hold exactly one ok_if P18 3 P row')
     e('IDENTITY_PROVIDER_LOGIN_ERROR' in runner and runner.count('login_probe ping-mfa') == 2,
       'the P18 row must drive the refusal through the runner login_probe twice (the refused attempt and the sign-in after the withdrawal)')
+    e(runner.count('--p18-base ping-otp') == 1,
+      'the P18 row must run the base IdP-MFA probes exactly once (phase3_broker.py --p18-base ping-otp)')
+    e(runner.count('p3_register_otp_seeds') >= 2 and runner.count('otp_seed_rc1') >= 3,
+      'the TOTP seeds the P5-P13/P19-P21 rows and the P18 base probes issue must be registered for the leak scan '
+      '(p3_register_otp_seeds called twice, the first call read by the P18 verdict through otp_seed_rc1)')
     e(row != '', 'identity-gate.md must have a row for the gate row P18')
     for needle in ('502', 'IDENTITY_PROVIDER_LOGIN_ERROR', 'mfa_not_asserted', 'no realm user', 'identity_provider_login_failure', 'keycloak_login_flow.py:132'):
         e(needle in row, f'the identity-gate.md P18 row must state {needle!r}')
     e('enforce-if-asserted' in gate and 'mfa_not_asserted' in gate and 'MFA enforced at Ping only' in gate,
       'identity-gate.md must state the enforce-if-asserted decision and the opt-out wording')
-    e(re.search(r'`REQUIRED_P3` is P1–P16, P18, P22–P27 and Z3 \(24 ids\)', gate) is not None, 'identity-gate.md must count P18, P22-P27 in REQUIRED_P3 (24 ids)')
+    e(re.search(r'`REQUIRED_P3` is P1–P27 and Z3 \(28 ids\)', gate) is not None,
+      'identity-gate.md must count P1-P27 (and P18, P22-P27) in REQUIRED_P3 (28 ids)')
 
     def required(phase_name):
         found = re.search(r'^REQUIRED_%s=\((.*)\)$' % phase_name, runner, re.M)
@@ -8563,9 +8616,14 @@ def check_mfa_docs(checks):
       and f'AG1–AG5 add five ({total + 5}, {total + 4}, {total - static + 4}, {total - static + 3})' in gate_flat,
       f'identity-gate.md must state the --phase 3/all inventory as {total} ids ({total - 1} without J7; {total - static - 1}/{total - static - 2} with --no-static --no-screenshots; '
       f'{total + 5}/{total + 4}/{total - static + 4}/{total - static + 3} on a bundle host with AG1-AG5)')
-    e('### Deprovisioning a PingFederate user' in dual and 'users disable' in dual and 'users logout' in dual
-      and 'P20' in dual and '8 hours' in dual and '15 minutes' in dual,
-      'dual-login.md must carry the decided deprovisioning contract (two-step, upstream alone ends nothing, the bounds, P20)')
+    for needle in ('### Deprovisioning a PingFederate user', 'users disable', 'users logout', 'P20',
+                   '8 hours', '15 minutes', '12 polls', '330 s', 'answered 200', 'deleted user',
+                   'configured limits, not measured ones', '0.01 s', '2.31 s', 'user_disabled'):
+        e(needle in flat, f'dual-login.md: the deprovisioning contract must state {needle!r}')
+    e('gate row P20 measured' not in flat,
+      'dual-login.md: the P20 figures are a hand walk and must be stated as one, not as a gate-row measurement')
+    e('related-files upload plus `GET /api/config` in K35' in flat,
+      'dual-login.md: the viewer RBAC paragraph must record the K35 related-files upload and /api/config 403 refusals')
     e("State the site's MFA stance explicitly, one of the two (enforce-if-asserted):" in dual
       and 'mfa_claim_name' in dual and 'mfa_claim_value' in dual and 'mfa_not_asserted' in dual,
       'dual-login.md must document the site-file MFA stance keys and the explicit choice (enforce-if-asserted)')
@@ -12346,6 +12404,1087 @@ else { process.stdout.write(output + '\n'); process.exitCode = status === 'PASS'
                   and report.get('cleanupObserved') is True,
                   'Mac W6 curl invocation requires semantic PASS and owned fixture cleanup')
 
+
+def _wave1_body(text, name, indent=''):
+    """The source of the Bash function `name` defined at `indent` (its closing brace at the same indent), or '' when it is absent.
+    Unlike function_body, a missing function does not raise: the assertion that reads the empty body reports it.
+    Comment-only lines are dropped, so a commented-out command cannot satisfy an assertion. A command continued with a
+    backslash reads as one line and a bare word compared with `==`/`!=` reads without its quotes (`== "true"` is `== true`),
+    so neither spelling of the same statement fails an assertion."""
+    opening = f'\n{indent}{name}() {{\n'
+    closing = f'\n{indent}}}\n'
+    begin = text.find(opening)
+    end = text.find(closing, begin + len(opening) - 1) if begin >= 0 else -1
+    block = text[begin + 1:end + len(closing)] if end >= 0 else ''
+    block = re.sub(r'(==|!=) "([A-Za-z0-9_.-]+)"', r'\1 \2', re.sub(r'[ \t]*\\\n[ \t]*', ' ', block))
+    return '\n'.join(line for line in block.split('\n') if not line.lstrip().startswith('#'))
+
+
+def _wave1_own_pid(body):
+    """`body` with the local that holds `${BASHPID:-$$}` spelled self_pid, so a renamed local reads the same."""
+    named = re.search(r'\blocal (\w+)="\$\{BASHPID:-\$\$\}"', body)
+    return re.sub(r'\b%s\b' % re.escape(named.group(1)), 'self_pid', body) if named else body
+
+
+def _wave1_guarded(body, guard, *fragments):
+    """True when a code line of `body` (comments dropped, see sh_lines) holds every fragment and each such line ends with `guard`.
+    `|| return` ends a line as `|| return $?` does: a bare return passes on the status of the command before it."""
+    lines = [line for line in sh_lines(body) if all(fragment in line for fragment in fragments)]
+    endings = (guard, guard[:-len(' $?')]) if guard.endswith('|| return $?') else (guard,)
+    return bool(lines) and all(line.endswith(endings) for line in lines)
+
+
+def check_wave1_errexit_and_retry(checks):
+    """Bash drops `set -e` inside a function called under if/!/&&/||, so the start-up path returns failures explicitly.
+    1a/1b  compose_cmd returns the failure of sync_image_pins, resolve_local_ui_image, identity_state and the runtime.yml preflight.
+    1c     apply_auth (sso/activate.sh) returns the failure of its preflight pipeline.
+    1d     cmd_start retries `compose_cmd up -d` only when compose_cmd got past its preflight (KRATE_COMPOSE_PREFLIGHT_OK).
+    1e     cmd_health reports a starting, non-restarting container as starting while it waits, not as crashing."""
+    e = checks.expect
+    gate = '[[ "${KRATE_COMPOSE_PREFLIGHT_OK:-false}" == true ]] || return 1'
+    starting = '"$health" == starting && "$restarting" != true && ( "$restarts" == 0 || "$wait" == true )'
+    for edition in EDITIONS:
+        path = f'{edition}/krate'
+        cli = (ROOT / path).read_text()
+        compose = _wave1_body(cli, 'compose_cmd')
+        start = _wave1_body(cli, 'cmd_start')
+        health = _wave1_body(cli, 'cmd_health')
+        for label, fragments in (('sync_image_pins', ('sync_image_pins ',)), ('resolve_local_ui_image', ('resolve_local_ui_image ',)),
+                                 ('identity_state', ('="$(identity_state)"',)), ('runtime.yml preflight', ('preflight.py"', '--mode runtime.yml'))):
+            e(_wave1_guarded(compose, '|| return $?', *fragments),
+              f'wave1 1a/1b {path}: compose_cmd must end its {label} line with `|| return $?`')
+        e(0 <= compose.find('KRATE_COMPOSE_PREFLIGHT_OK=false') < compose.find('KRATE_COMPOSE_PREFLIGHT_OK=true') < compose.rfind('"${COMPOSE_BIN[@]}"'),
+          f'wave1 1d {path}: compose_cmd must set KRATE_COMPOSE_PREFLIGHT_OK=false first and =true only before its final Compose call')
+        e(0 <= start.find('KRATE_COMPOSE_PREFLIGHT_OK=false') < start.find('if ! compose_cmd up -d; then') < start.find(gate) < start.find('sleep 3')
+          < start.rfind('compose_cmd up -d'),
+          f'wave1 1d {path}: cmd_start must test KRATE_COMPOSE_PREFLIGHT_OK between the failed `compose_cmd up -d` and the retry')
+        e(0 <= health.find(starting) < health.find('crashing+='),
+          f'wave1 1e {path}: cmd_health must label a starting, non-restarting container `starting` while it waits (`|| "$wait" == true`), ahead of the crashing branch')
+    e(_wave1_guarded(_wave1_body((ROOT / 'sso/activate.sh').read_text(), 'apply_auth'), '|| return $?', 'preflight.py"', '--mode "$mode"'),
+      'wave1 1c sso/activate.sh: apply_auth must end its preflight.py pipeline line with `|| return $?`')
+
+
+def check_wave1_preset_auth_recovery(checks):
+    """Preset authentication is staged and recovered under the CLI locks (sso/operations.sh).
+    2a  render-auth runs only in _execute_staged_config_work, which cmd_config calls after operation_lock and identity_lock.
+    2b  _reconcile_config_service runs `krate auth configure|apply` as a fresh CLI process with `|| return $?`, not through _orig_cmd_auth.
+    2c  every reconcile command of _reconcile_config_service returns its failure.
+    2d  stopped monitoring is started again only when current.json records an auth transition or monitoring_was_running true."""
+    e = checks.expect
+    path = 'sso/operations.sh'
+    ops = (ROOT / path).read_text()
+    staged = _wave1_body(ops, '_execute_staged_config_work')
+    config = _wave1_body(ops, 'cmd_config')
+    reconcile = _wave1_body(ops, '_reconcile_config_service')
+    recorded = r'''if grep -Eq '"operation":[[:space:]]*"auth_transition"|"monitoring_was_running":[[:space:]]*true' "$SCRIPT_DIR/auth/.operation-recovery/current.json"'''
+    code = '\n'.join(sh_lines(ops))
+    e(code.count('--action render-auth') == 1 and staged.count('--action render-auth') == 1 and '      RENDER_AUTH)' in staged,
+      f'wave1 2a {path}: `--action render-auth` must occur once, in the RENDER_AUTH arm of _execute_staged_config_work')
+    calls = [found.start() for found in re.finditer(r'_execute_staged_config_work\b', config)]
+    e(len(calls) == 2 and code.count('_execute_staged_config_work') == 3,
+      f'wave1 2a {path}: _execute_staged_config_work must be called only from cmd_config (its apply and recover arms)')
+    for call in calls:
+        arm = config[config.rfind(';;', 0, call) + 2:call]
+        lock_line = re.search(r'^\s*operation_lock "[^"\n]+"\s*$', arm, re.M)
+        identity_line = re.search(r'^\s*identity_lock\s*$', arm, re.M)
+        e(lock_line is not None and identity_line is not None and lock_line.start() < identity_line.start(),
+          f'wave1 2a {path}: cmd_config must take operation_lock, then identity_lock, before each _execute_staged_config_work call')
+    e(_wave1_guarded(reconcile, '|| return $?', '"$SCRIPT_DIR/krate" auth configure') and _wave1_guarded(reconcile, '|| return $?', '"$SCRIPT_DIR/krate" auth apply'),
+      f'wave1 2b {path}: _reconcile_config_service must run `"$SCRIPT_DIR/krate" auth configure` and `auth apply` with `|| return $?`')
+    e(reconcile != '' and '_orig_cmd_auth' not in reconcile,
+      f'wave1 2b {path}: _reconcile_config_service must not call _orig_cmd_auth (a fresh `krate auth` process owns the exit status)')
+    for command in ('"$SCRIPT_DIR/krate" monitor up', 'monitor_compose up -d', '"$SCRIPT_DIR/krate" auth configure', '"$SCRIPT_DIR/krate" auth apply',
+                    'identity_compose up -d', 'compose_cmd up -d'):
+        e(_wave1_guarded(reconcile, '|| return $?', command),
+          f'wave1 2c {path}: _reconcile_config_service must end every `{command}` line with `|| return $?`')
+    e(0 <= reconcile.find(recorded) < reconcile.find('mon_running="recover"') < reconcile.find('[[ -n "$mon_running" ]] || return 0')
+      < reconcile.find('"$SCRIPT_DIR/krate" monitor up'),
+      f'wave1 2d {path}: _reconcile_config_service must start stopped monitoring only after current.json records "operation": "auth_transition" or "monitoring_was_running": true')
+    e(reconcile != '' and 'docker ps -aq' not in reconcile and 'mon_any_cid' not in reconcile,
+      f'wave1 2d {path}: _reconcile_config_service must not count stopped monitoring containers (`docker ps -aq`) as running')
+
+
+def check_wave1_identity_deferral(checks):
+    """An identity step skipped on a stopped cluster stays pending and is completed by `krate start`.
+    3a  a skipped IDENTITY_UP is recorded pending, not succeeded (sso/operations.sh).
+    3b  cmd_start calls ensure_runtime_identity_bootstrapped, which reads identity_bootstrap_pending, before `compose_cmd up -d`.
+    3c  cmd_identity (sso/operations.sh) and ensure_runtime_identity_bootstrapped clear pending state with `--scope identity` only."""
+    e = checks.expect
+    clear = 'config-clear-pending "${common_args[@]}" --scope identity'
+    succeeded, pending = '--step identity_up --status succeeded', '--step identity_up --status pending'
+    ops = (ROOT / 'sso/operations.sh').read_text()
+    staged = _wave1_body(ops, '_execute_staged_config_work')
+    begin = staged.find('\n      IDENTITY_UP)\n')
+    arm = staged[begin:staged.find('\n      RECONCILE)\n', begin)] if begin >= 0 else ''
+    ident = _wave1_body(ops, 'cmd_identity')
+    e('[[ "$should_run_identity_up" == true ]]' in arm and arm.count(succeeded) == 1 and arm.count(pending) == 1
+      and 0 <= arm.find('"$SCRIPT_DIR/krate" identity up') < arm.find(succeeded) < arm.find(pending),
+      'wave1 3a sso/operations.sh: the IDENTITY_UP arm must record `succeeded` only after `krate identity up` ran and `pending` when it was skipped')
+    e(re.search(r'\n\s*else\n\s*_ops_py config-exec-helper [^\n]*' + re.escape(pending), arm) is not None,
+      'wave1 3a sso/operations.sh: the skipped IDENTITY_UP step (else branch of should_run_identity_up) must be recorded `--status pending`')
+    e(clear in ident and '--scope cluster' not in ident,
+      'wave1 3c sso/operations.sh: cmd_identity must clear pending state with `config-clear-pending ... --scope identity`, never `--scope cluster`')
+    for edition in EDITIONS:
+        path = f'{edition}/krate'
+        cli = (ROOT / path).read_text()
+        boot = _wave1_body(cli, 'ensure_runtime_identity_bootstrapped')
+        start = _wave1_body(cli, 'cmd_start')
+        call = re.search(r'^\s*ensure_runtime_identity_bootstrapped\s*$', start, re.M)
+        e('grep -q \'"identity_bootstrap_pending"\' "$SCRIPT_DIR/auth/.config-applied.json"' in boot and 'cmd_identity_up' in boot,
+          f'wave1 3b {path}: ensure_runtime_identity_bootstrapped must read identity_bootstrap_pending from auth/.config-applied.json and run cmd_identity_up')
+        e(call is not None and call.start() < start.find('compose_cmd up -d'),
+          f'wave1 3b {path}: cmd_start must call ensure_runtime_identity_bootstrapped before `compose_cmd up -d`')
+        e(0 <= boot.find('cmd_identity_up') < boot.find(clear) and '--scope cluster' not in boot,
+          f'wave1 3c {path}: ensure_runtime_identity_bootstrapped must clear pending state with `--scope identity` after cmd_identity_up, never `--scope cluster`')
+
+
+def check_wave1_cleanup_ownership(checks):
+    """A process cleans up what it created; only the lock owner removes the locks (sso/operations.sh).
+    4a  the kcadm session is owned per `${BASHPID:-$$}` (KCADM_OWNER_PID) and logged out before the lock-owner early return.
+    4b  the identity work directory is owned per `${BASHPID:-$$}` (IDENTITY_TMPDIR_OWNER_PID) and removed before the lock-owner early return.
+    4c  the lock owner is the pid recorded in the lock directory; stale work directories are swept only by that owner."""
+    e = checks.expect
+    path = 'sso/operations.sh'
+    self_pid = 'local self_pid="${BASHPID:-$$}"'
+    owner = 'KCADM_OWNER_PID="$self_pid"'
+    sweep = 'rm -rf "$SCRIPT_DIR"/auth/.identity-work.??????'
+    ops = (ROOT / path).read_text()
+    login = _wave1_own_pid(_wave1_body(ops, 'kcadm_login', '  '))
+    logout = _wave1_body(ops, 'kcadm_logout', '  ')
+    cleanup = _wave1_own_pid(_wave1_body(ops, 'operation_cleanup'))
+    tmpdir = _wave1_own_pid(_wave1_body(ops, 'identity_tmpdir'))
+    e(re.search(r'^KCADM_OWNER_PID=""$', ops, re.M) is not None and 'KCADM_OWNER_PID=""' in logout
+      and 0 <= login.find(self_pid) < login.find(owner) < login.find('_orig_kcadm_login "$@"') < login.rfind(owner),
+      f'wave1 4a {path}: the kcadm_login wrapper must record KCADM_OWNER_PID from `${{BASHPID:-$$}}` before and after the login, and the kcadm_logout wrapper must clear it')
+    e(0 <= cleanup.find(self_pid) < cleanup.find('"${KCADM_OWNER_PID:-$self_pid}" == "$self_pid"') < cleanup.find('kcadm_logout') < cleanup.find('return 0'),
+      f'wave1 4a {path}: operation_cleanup must log out the kcadm session of its own process before the lock-owner early return')
+    e(re.search(r'^IDENTITY_TMPDIR_OWNER_PID=""$', ops, re.M) is not None
+      and 0 <= tmpdir.find(self_pid) < tmpdir.find('mktemp -d') < tmpdir.find('IDENTITY_TMPDIR_OWNER_PID="$self_pid"'),
+      f'wave1 4b {path}: identity_tmpdir must record IDENTITY_TMPDIR_OWNER_PID from `${{BASHPID:-$$}}` for the directory it creates')
+    e(0 <= cleanup.find('"${IDENTITY_TMPDIR_OWNER_PID:-$self_pid}" == "$self_pid"') < cleanup.find('rm -rf "$IDENTITY_TMPDIR"') < cleanup.find('return 0'),
+      f'wave1 4b {path}: operation_cleanup must remove the work directory of its own process before the lock-owner early return')
+    e('echo "$holder_pid" > "$tmp/pid"' in _wave1_body(ops, 'identity_lock')
+      and 0 <= cleanup.find('"$IDENTITY_LOCK/pid"') < cleanup.find('"$id_pid" == "$self_pid"') < cleanup.find('rm -rf "$IDENTITY_LOCK"'),
+      f'wave1 4c {path}: identity_lock must record the lock owner in the lock directory and operation_cleanup must remove the lock only for that owner')
+    e(0 <= tmpdir.find('.identity.lock/pid') < tmpdir.find('[[ -z "$lock_pid" || "$lock_pid" == "$self_pid" ]]') < tmpdir.find(sweep) and tmpdir.count(sweep) == 1,
+      f'wave1 4c {path}: identity_tmpdir must sweep stale .identity-work.* directories only when no other process owns the identity lock')
+
+
+def check_wave1_core_cli_guards(checks):
+    """CLI and storage fixes of the same change set, in both editions unless a file is named.
+    U-2   render_revision and perses_revision tolerate a missing path.
+    U-3   cmd_lag tolerates an empty consumer-group list.
+    U-4   clear-cluster holds the operation lock; KRaft deletes nothing on the host, EPC only through epc_clear_data_dirs.
+    U-5   the idp-watch profile is selected for stop/down/ps/logs (compose_cmd, identity_compose, identity_container, sso/activate.sh).
+    U-6   rotating PING_KEYCLOAK_CLIENT_SECRET reconciles idp-watch.
+    U-7   a staged rotation never overwrites KEYCLOAK_DB_PASSWORD with a placeholder (sso/operations.sh).
+    U-9a  kafka auth enable fails when the brokers are not ready within its 90 s wait.
+    U-9b  kafka renew-tls discards the kept previous certificate before the rollback verdict.
+    U-10  epc/storage-guard.sh accepts a mountinfo separator before the last three fields and stops at the first one."""
+    e = checks.expect
+    clause = '"${1:-}" == stop || "${1:-}" == down || "${1:-}" == ps || "${1:-}" == logs'
+    for edition in EDITIONS:
+        path = f'{edition}/krate'
+        cli = (ROOT / path).read_text()
+        for name in ('render_revision', 'perses_revision'):
+            body = _wave1_body(cli, name)
+            e(re.search(r'\{ find [^}]*\|\| true; \}', body) is not None and _wave1_guarded(body, '|| true', 'xargs cat'),
+              f'wave1 U-2 {path}: {name} must keep `{{ find ... || true; }}` and end its `xargs cat` line with `|| true`')
+        lag = _wave1_body(cli, 'cmd_lag')
+        e(re.search(r'raw_groups="\$\(docker exec [^)]*--list 2>/dev/null\)" \|\| die', lag) is not None
+          and _wave1_guarded(lag, '|| true)"', 'groups="$(printf', '"$raw_groups"', 'grep -v "^$"') and '--list 2>/dev/null | grep' not in lag,
+          f'wave1 U-3 {path}: cmd_lag must list the groups first (`raw_groups=... || die`) and filter them in a pipeline that ends with `|| true`')
+        wipe = _wave1_body(cli, 'cmd_clear_cluster')
+        e(0 <= wipe.find('operation_lock "clear-cluster"') < wipe.find('(cmd_monitor down -v) 2>/dev/null ||') < wipe.find('cmd_uninstall --purge --yes'),
+          f'wave1 U-4 {path}: cmd_clear_cluster must take operation_lock "clear-cluster" before `(cmd_monitor down -v)` (a subshell) and cmd_uninstall')
+        if edition == 'kraft':
+            e(wipe != '' and not any(token in wipe for token in ('rm -rf', 'KAFKA_DATA_DIR', '/krate/broker-', 'Stage 3')),
+              f'wave1 U-4 {path}: cmd_clear_cluster must not delete host data in the KRaft edition (no rm -rf, KAFKA_DATA_DIR, /krate/broker-, Stage 3)')
+        else:
+            e(0 <= wipe.find('cmd_uninstall --purge --yes') < wipe.find('epc_clear_data_dirs || die') and 'rm -rf' not in wipe,
+              f'wave1 U-4 {path}: cmd_clear_cluster must clear EPC host data only through `epc_clear_data_dirs || die`, after cmd_uninstall')
+        compose = _wave1_body(cli, 'compose_cmd')
+        selector = _wave1_body(cli, 'identity_compose')
+        e(0 <= compose.find(clause) < compose.find('set -- --profile idp-watch "$@"') < compose.find('set -- --profile sso "$@"'),
+          f'wave1 U-5 {path}: compose_cmd must add `--profile idp-watch` for stop/down/ps/logs, ahead of `--profile sso`')
+        e(0 <= selector.find(clause) < selector.find('prof+=(--profile idp-watch)')
+          and 'identity_compose --profile idp-watch ps -a -q "$1"' in _wave1_body(cli, 'identity_container'),
+          f'wave1 U-5 {path}: identity_compose must add the idp-watch profile for stop/down/ps/logs and identity_container must pass it for idp-watch')
+        rotate = _wave1_body(cli, 'cmd_identity_rotate')
+        ping = rotate.rfind('\n    PING_KEYCLOAK_CLIENT_SECRET)\n')
+        ping_arm = rotate[ping:rotate.find(';;', ping)] if ping >= 0 else ''
+        e(0 <= ping_arm.find('identity_rotate_ping_secret') < ping_arm.find('identity_up_service keycloak') < ping_arm.find('IDP_WATCH_ENABLED')
+          < ping_arm.find('identity_compose --profile idp-watch up -d')
+          and re.search(r'identity_compose --profile idp-watch up -d [^\n]*--wait[^\n]* idp-watch\s*$', ping_arm, re.M) is not None,
+          f'wave1 U-6 {path}: the PING_KEYCLOAK_CLIENT_SECRET arm of cmd_identity_rotate must bring idp-watch up (`--wait`) after identity_up_service keycloak')
+        enable = _wave1_body(cli, 'cmd_kafka_auth_enable')
+        renew = _wave1_body(cli, 'cmd_kafka_renew_tls')
+        e(0 <= enable.find('ready=false') < enable.find('start_time < 90') < enable.find('ready=true') < enable.find('[[ "$ready" == true ]] || die'),
+          f'wave1 U-9a {path}: cmd_kafka_auth_enable must die when the brokers are not ready after its 90 s wait (ready flag)')
+        e(0 <= renew.find('rollback-tls') < renew.find('discard-previous-tls') < renew.find('if (( ${#rollback_failed[@]} )); then')
+          < renew.find('the previous certificate is restored and verified on all brokers'),
+          f'wave1 U-9b {path}: cmd_kafka_renew_tls must run discard-previous-tls after rollback-tls and before the rollback_failed verdict')
+    activate = _wave1_body((ROOT / 'sso/activate.sh').read_text(), 'apply_auth')
+    ops = (ROOT / 'sso/operations.sh').read_text()
+    staged = _wave1_body(ops, '_execute_staged_config_work')
+    rotation = staged.find('\n      ROTATE)\n')
+    rotation_arm = staged[rotation:staged.find(';;', rotation)] if rotation >= 0 else ''
+    row = _wave1_body((ROOT / 'epc/storage-guard.sh').read_text(), 'epc_storage_mount_row')
+    e(1 <= activate.count('identity_compose --profile idp-watch ps -q idp-watch') == activate.count('identity_compose --profile idp-watch stop idp-watch')
+      and 'compose_cmd ps -q idp-watch' not in activate and 'compose_cmd stop idp-watch' not in activate,
+      'wave1 U-5 sso/activate.sh: apply_auth must look up and stop idp-watch through `identity_compose --profile idp-watch` (one stop per lookup), not compose_cmd')
+    e('cmd_identity_rotate "$arg1" --value' in rotation_arm and 'set_env_file_value' not in rotation_arm and 'pending-recovery-placeholder' not in ops,
+      'wave1 U-7 sso/operations.sh: the ROTATE arm of _execute_staged_config_work must not overwrite the key in .env (no set_env_file_value, no pending-recovery-placeholder)')
+    e(0 <= row.find('$i == - && i + 3 <= NF') < row.find('break') and 'i + 3 == NF' not in row,
+      'wave1 U-10 epc/storage-guard.sh: epc_storage_mount_row must accept the separator with `i + 3 <= NF` and break '
+      '(the `break` is asserted here: the `first separator stop` table of scripts/check-epc-storage.sh passes without it)')
+
+
+
+_WAVE1_MISSING = object()
+
+
+def _wave1_load_py(rel_path, mod_name):
+    """Load ROOT/rel_path isolated from already-imported sso siblings; restore sys.path and sys.modules."""
+    target = ROOT / rel_path
+    if not target.is_file():
+        return None, 'file missing'
+    spec = importlib.util.spec_from_file_location(mod_name, target)
+    if spec is None or spec.loader is None:
+        return None, 'no loader'
+    module = importlib.util.module_from_spec(spec)
+    sibling_dir = str(ROOT / 'sso')
+    saved_ident = sys.modules.pop('identity', _WAVE1_MISSING)
+    before = set(sys.modules)
+    sys.path.insert(0, sibling_dir)
+    sink = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            spec.loader.exec_module(module)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:
+        return None, '%s: %s' % (type(exc).__name__, str(exc)[:200])
+    finally:
+        if sibling_dir in sys.path:
+            sys.path.remove(sibling_dir)
+        for added in set(sys.modules) - before:
+            sys.modules.pop(added, None)
+        sys.modules.pop('identity', None)
+        if saved_ident is not _WAVE1_MISSING:
+            sys.modules['identity'] = saved_ident
+    return module, None
+
+
+def _wave1_run(fn, *args):
+    """Run fn(*args) capturing stdout/stderr and restoring sys.modules/sys.path; return (val, exc, err_str)."""
+    mods_before = dict(sys.modules)
+    path_before = list(sys.path)
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            return fn(*args), None, buf_err.getvalue()
+    except KeyboardInterrupt:
+        raise
+    except (Exception, SystemExit) as exc:
+        return None, exc, buf_err.getvalue()
+    finally:
+        for added in set(sys.modules) - set(mods_before):
+            sys.modules.pop(added, None)
+        for mod_key, mod_val in mods_before.items():
+            sys.modules[mod_key] = mod_val
+        sys.path[:] = path_before
+
+
+def _wave1_openssl_in(cwd, *args):
+    res = subprocess.run(['openssl', *args], cwd=cwd, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if res.returncode != 0:
+        raise RuntimeError('openssl %s exit %d' % (args[0], res.returncode))
+
+
+def check_wave1_auth_preset_plan(checks):
+    """2e/2f/2g: PingFederate preset extraction and planning preserve AD groups, truststore and scopes."""
+    e = checks.expect
+    rel = 'sso/operations.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_ops_plan')
+    extract_fn = getattr(mod, 'extract_installed_idp_site', None) if mod else None
+    plan_fn = getattr(mod, '_plan_auth_preset', None) if mod else None
+    if not callable(extract_fn) or not callable(plan_fn):
+        for cid in ('2e', '2f', '2g'):
+            e(False, 'wave1 %s %s: missing preset helpers (%s)' % (cid, rel, err or 'missing'))
+        return
+    base_env = {'KAFKA_UI_AUTH_CONFIG': 'runtime.yml', 'KEYCLOAK_ENABLED': 'true',
+                'KEYCLOAK_PUBLIC_URL': 'https://krate.example.test/identity',
+                'KEYCLOAK_VIEWER_GROUP': 'KRATE_VIEWERS', 'KEYCLOAK_ADMIN_GROUP': 'KRATE_ADMINS',
+                'KEYCLOAK_SESSION_IDLE_MINUTES': '30', 'KEYCLOAK_SESSION_MAX_HOURS': '8'}
+    base_site = {'mfa_not_asserted': True, 'client_id': 'krate-pingfederate',
+                 'public_url': 'https://krate.example.test',
+                 'issuer': 'https://krate.example.test/identity/realms/ping',
+                 'authorization_url': 'https://krate.example.test/authorize',
+                 'token_url': 'https://krate.example.test/token',
+                 'userinfo_url': 'https://krate.example.test/userinfo',
+                 'jwks_url': 'https://krate.example.test/jwks'}
+
+    def _installed(scope_str):
+        return {'truststore': 'system',
+                'identityProviders': [{'alias': 'pingfederate', 'config': {
+                    'issuer': 'https://krate.example.test/identity/realms/ping',
+                    'clientId': 'krate-pingfederate', 'defaultScope': scope_str}}],
+                'identityProviderMappers': [
+                    {'config': {'group': '/KRATE_VIEWERS', 'claims': json.dumps([{'key': 'memberOf', 'value': 'AD-VIEW'}])}},
+                    {'config': {'group': '/KRATE_ADMINS', 'claims': json.dumps([{'key': 'memberOf', 'value': 'AD-ADMIN'}])}},
+                ]}
+
+    def _pairs(plan_doc):
+        found = []
+        for mapper in (plan_doc.get('identityProviderMappers') or []):
+            cfg = mapper.get('config') or {}
+            claims = json.loads(cfg.get('claims') or '[]')
+            first = claims[0] if claims and isinstance(claims[0], dict) else {}
+            found.append((cfg.get('group'), first.get('key'), first.get('value')))
+        return found
+
+    with tempfile.TemporaryDirectory() as tmp:
+        idp_file = Path(tmp) / 'auth' / 'keycloak' / 'pingfederate-idp.json'
+        idp_file.parent.mkdir(parents=True, exist_ok=True)
+        idp_file.write_text(json.dumps(_installed('openid profile email groups')), encoding='utf-8')
+        (Path(tmp) / 'kafbat.yml').write_text('kafka:\n  clusters:\n    - name: krate\n', encoding='utf-8')
+        ext, exc1, _ = _wave1_run(extract_fn, tmp, {})
+        e(exc1 is None and isinstance(ext, dict)
+          and (ext.get('viewer_group'), ext.get('admin_group'), ext.get('groups_claim')) == ('AD-VIEW', 'AD-ADMIN', 'memberOf'),
+          'wave1 2e %s: extract_installed_idp_site must preserve installed AD group mappings' % rel)
+        e(exc1 is None and isinstance(ext, dict) and ext.get('idp_truststore') == 'system',
+          'wave1 2f %s: extract_installed_idp_site must preserve installed idp_truststore' % rel)
+        e(exc1 is None and isinstance(ext, dict) and ext.get('scopes') == ['openid', 'profile', 'email', 'groups'],
+          'wave1 2g %s: extract_installed_idp_site must map defaultScope to scopes' % rel)
+
+        ws = {'effective_dir': tmp, 'source_dir': tmp,
+              'projects': {'cluster': 'krate-kraft', 'monitoring': 'krate-kraft-monitoring'}, 'edition': 'kraft'}
+        res, exc2, _ = _wave1_run(plan_fn, ws, {'mode': 'ping_federate', 'site': dict(base_site)}, dict(base_env))
+        doc = ((res or {}).get('write') or {}).get('keycloak/pingfederate-idp.json') or {} if isinstance(res, dict) else {}
+        prov = ((doc.get('identityProviders') or [{}])[0]).get('config') or {}
+        pairs = _pairs(doc)
+        e(exc2 is None and doc.get('truststore') == 'system',
+          'wave1 2f %s: _plan_auth_preset must preserve installed truststore mode' % rel)
+        e(exc2 is None and prov.get('defaultScope') == 'openid profile email groups',
+          'wave1 2g %s: _plan_auth_preset must preserve installed scopes' % rel)
+        e(exc2 is None and ('/KRATE_VIEWERS', 'memberOf', 'AD-VIEW') in pairs
+          and ('/KRATE_ADMINS', 'memberOf', 'AD-ADMIN') in pairs,
+          'wave1 2e %s: _plan_auth_preset must preserve installed Viewer and Admin mappings' % rel)
+
+        exp_site = dict(base_site, viewer_group='KRATE_VIEWERS', admin_group='KRATE_ADMINS',
+                        groups_claim='groups', scopes=['openid', 'profile', 'email'],
+                        _explicit_viewer_group=True, _explicit_admin_group=True,
+                        _explicit_groups_claim=True, _explicit_scopes=True)
+        res_exp, exc3, _ = _wave1_run(plan_fn, ws, {'mode': 'ping_federate', 'site': exp_site}, dict(base_env))
+        doc_exp = ((res_exp or {}).get('write') or {}).get('keycloak/pingfederate-idp.json') or {} if isinstance(res_exp, dict) else {}
+        prov_exp = ((doc_exp.get('identityProviders') or [{}])[0]).get('config') or {}
+        pairs_exp = _pairs(doc_exp)
+        e(exc3 is None and prov_exp.get('defaultScope') == 'openid profile email',
+          'wave1 2g %s: explicit preset scopes must override installed scopes' % rel)
+        e(exc3 is None and ('/KRATE_VIEWERS', 'groups', 'KRATE_VIEWERS') in pairs_exp
+          and ('/KRATE_ADMINS', 'groups', 'KRATE_ADMINS') in pairs_exp,
+          'wave1 2e %s: explicit preset group mappings must override installed mappings' % rel)
+
+        off_dir = Path(tmp) / 'offline'
+        off_file = off_dir / 'auth' / 'keycloak' / 'pingfederate-idp.json'
+        off_file.parent.mkdir(parents=True, exist_ok=True)
+        off_file.write_text(json.dumps(_installed('openid profile email offline_access')), encoding='utf-8')
+        ext_off, exc4, _ = _wave1_run(extract_fn, str(off_dir), {})
+        e(exc4 is None and isinstance(ext_off, dict) and 'scopes' not in ext_off,
+          'wave1 2g %s: extract_installed_idp_site must omit scopes containing offline_access' % rel)
+
+
+def check_wave1_edition_brokers(checks):
+    """2i: _brokers_for_edition and its callers select two EPC vs four KRaft brokers."""
+    e = checks.expect
+    rel = 'sso/operations.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_ops_brokers')
+    b_fn = getattr(mod, '_brokers_for_edition', None) if mod else None
+    svc_fn = getattr(mod, 'affected_services_for_key', None) if mod else None
+    inv_fn = getattr(mod, 'get_compose_inventory', None) if mod else None
+    if not (callable(b_fn) and callable(svc_fn) and callable(inv_fn)):
+        e(False, 'wave1 2i %s: missing broker selection functions (%s)' % (rel, err or 'missing'))
+        return
+    val, exc, _ = _wave1_run(lambda: (tuple(b_fn('epc', 'any')), tuple(b_fn('kraft', 'x-epc')), tuple(b_fn(None, 'krate-epc'))))
+    e(exc is None and val is not None and val[0] == ('kafka-92', 'kafka-93')
+      and len(val[1]) == 4 and 'kafka-94' in val[1] and val[2] == ('kafka-92', 'kafka-93'),
+      'wave1 2i %s: _brokers_for_edition must honor explicit edition ahead of -epc project suffix' % rel)
+    epc_s, exc1, _ = _wave1_run(svc_fn, 'KAFKA_BROKER_94_PORT', '.env', 'krate-kraft', 'krate-kraft-monitoring', {}, {}, 'pristine', 'epc')
+    kr_s, exc2, _ = _wave1_run(svc_fn, 'KAFKA_BROKER_94_PORT', '.env', 'krate-kraft', 'krate-kraft-monitoring', {}, {}, 'pristine', 'kraft')
+    unm_s, exc3, _ = _wave1_run(svc_fn, 'SOME_UNMAPPED_SETTING', '.env', 'krate-kraft', 'krate-kraft-monitoring', {}, {}, 'pristine', 'epc')
+    e(exc1 is None and exc2 is None and exc3 is None
+      and 'kafka-94' not in [x.get('service') for x in (epc_s or [])]
+      and 'kafka-94' in [x.get('service') for x in (kr_s or [])]
+      and 'kafka-94' not in [x.get('service') for x in (unm_s or [])]
+      and 'kafka-92' in [x.get('service') for x in (unm_s or [])],
+      'wave1 2i %s: affected_services_for_key must scope brokers via edition' % rel)
+    with tempfile.TemporaryDirectory() as tmp:
+        inv_ws = {'effective_dir': tmp, 'source_dir': tmp,
+                  'projects': {'cluster': 'krate-epc', 'monitoring': 'krate-epc-monitoring'},
+                  'edition': 'epc', 'monitoring_env_path': os.path.join(tmp, 'monitoring', '.env')}
+        inv, exc4, _ = _wave1_run(inv_fn, inv_ws)
+        svcs = (inv or {}).get('krate-epc') or []
+        e(exc4 is None and 'kafka-92' in svcs and 'kafka-94' not in svcs,
+          'wave1 2i %s: get_compose_inventory fallback must use EPC broker set' % rel)
+
+
+def check_wave1_static_pins(checks):
+    """2i/2j: AST check that enforce_local_ca is absent and broker callers invoke _brokers_for_edition."""
+    import ast
+    e = checks.expect
+    rel = 'sso/operations.py'
+    try:
+        tree = ast.parse((ROOT / rel).read_text(encoding='utf-8'))
+    except (OSError, SyntaxError) as exc:
+        e(False, 'wave1 2j %s: parse failed (%s)' % (rel, exc))
+        return
+    bad_ids = sum(1 for n in ast.walk(tree)
+                  if (isinstance(n, ast.Name) and n.id == 'enforce_local_ca')
+                  or (isinstance(n, ast.Attribute) and n.attr == 'enforce_local_ca')
+                  or (isinstance(n, (ast.arg, ast.keyword)) and n.arg == 'enforce_local_ca'))
+    e(bad_ids == 0, 'wave1 2j %s: must not contain enforce_local_ca identifier' % rel)
+    brokers = {'kafka-92', 'kafka-93', 'kafka-94', 'kafka-95'}
+    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    for caller in ('affected_services_for_key', 'get_compose_inventory'):
+        fn_node = funcs.get(caller)
+        has_call = fn_node is not None and any(
+            isinstance(n, ast.Call) and ((isinstance(n.func, ast.Name) and n.func.id == '_brokers_for_edition')
+                                         or (isinstance(n.func, ast.Attribute) and n.func.attr == '_brokers_for_edition'))
+            for n in ast.walk(fn_node))
+        has_inline = fn_node is not None and any(
+            isinstance(n, (ast.Tuple, ast.List, ast.Set))
+            and len({el.value for el in n.elts if isinstance(el, ast.Constant) and isinstance(el.value, str)} & brokers) >= 2
+            for n in ast.walk(fn_node))
+        e(has_call and not has_inline,
+          'wave1 2i %s: %s must call _brokers_for_edition without inline broker lists' % (rel, caller))
+
+
+def check_wave1_identity_pending(checks):
+    """3d: finalize retains identity_bootstrap_pending on pending/skipped identity_up and clears on succeeded."""
+    e = checks.expect
+    rel = 'sso/operations.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_ops_pending')
+    helper_fn = getattr(mod, '_cmd_config_exec_helper', None) if mod else None
+    if not callable(helper_fn):
+        e(False, 'wave1 3d %s: missing _cmd_config_exec_helper (%s)' % (rel, err or 'missing'))
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, 'auth', '.operation-recovery'), exist_ok=True)
+        os.makedirs(os.path.join(tmp, 'monitoring'), exist_ok=True)
+        Path(tmp, '.env').write_text('KEYCLOAK_ENABLED=true\n', encoding='utf-8')
+        Path(tmp, 'monitoring', '.env').write_text('GRAFANA_PORT=3000\n', encoding='utf-8')
+        rec_path = Path(tmp, 'auth', '.operation-recovery', 'current.json')
+        app_path = Path(tmp, 'auth', '.config-applied.json')
+        ws = {'source_dir': tmp, 'effective_dir': tmp,
+              'projects': {'cluster': 'krate-kraft', 'monitoring': 'krate-kraft-monitoring'}}
+        saved_res = getattr(mod, '_resolve_ws_from_args', _WAVE1_MISSING)
+        setattr(mod, '_resolve_ws_from_args', lambda _a: ws)
+
+        def _exec_step(act, st_name, st_val):
+            ns = argparse.Namespace(action=act, key=None, out_file=None, step=st_name, status=st_val, error=None)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = helper_fn(ns)
+            return rc, buf.getvalue()
+
+        try:
+            want = [{'project': 'krate-kraft', 'service': 'keycloak', 'reason': 'identity_bootstrap_pending'}]
+            rec_path.write_text(json.dumps({'op_id': 'op1', 'steps': [{'step': 'identity_up', 'status': 'pending'}],
+                                            'completed_steps': [], 'identity_up_required': False, 'changes': []}), encoding='utf-8')
+            s1, e1, _ = _wave1_run(_exec_step, 'step', 'identity_up', 'pending')
+            f1, e2, _ = _wave1_run(_exec_step, 'finalize', None, 'succeeded')
+            d1 = json.loads(f1[1]) if e2 is None and f1 else {}
+            saved = json.loads(app_path.read_text(encoding='utf-8')) if app_path.is_file() else {}
+            st_map = {s.get('step'): s.get('status') for s in (d1.get('steps') or [])}
+            e(e1 is None and e2 is None and s1[0] == 0 and f1[0] == 0
+              and saved.get('pending_services') == want and d1.get('identity_bootstrap_pending') is True
+              and st_map.get('identity_up') == 'pending',
+              'wave1 3d %s: pending identity_up must persist identity_bootstrap_pending on finalize' % rel)
+
+            rec_path.write_text(json.dumps({'op_id': 'op2', 'steps': [{'step': 'identity_up', 'status': 'pending'}],
+                                            'completed_steps': [], 'identity_up_required': False, 'changes': []}), encoding='utf-8')
+            _wave1_run(_exec_step, 'step', 'identity_up', 'skipped')
+            f2, e3, _ = _wave1_run(_exec_step, 'finalize', None, 'succeeded')
+            d2 = json.loads(f2[1]) if e3 is None and f2 else {}
+            e(e3 is None and d2.get('pending_services') == want,
+              'wave1 3d %s: skipped identity_up must retain identity_bootstrap_pending' % rel)
+
+            rec_path.write_text(json.dumps({'op_id': 'op3', 'steps': [{'step': 'identity_up', 'status': 'pending'}],
+                                            'completed_steps': [], 'identity_up_required': False,
+                                            'identity_bootstrap_pending': True, 'changes': []}), encoding='utf-8')
+            _wave1_run(_exec_step, 'step', 'identity_up', 'succeeded')
+            f3, e4, _ = _wave1_run(_exec_step, 'finalize', None, 'succeeded')
+            d3 = json.loads(f3[1]) if e4 is None and f3 else {}
+            e(e4 is None and d3.get('pending_services') == [] and d3.get('identity_bootstrap_pending') is False,
+              'wave1 3d %s: succeeded identity_up must clear identity_bootstrap_pending' % rel)
+        finally:
+            if saved_res is _WAVE1_MISSING:
+                delattr(mod, '_resolve_ws_from_args')
+            else:
+                setattr(mod, '_resolve_ws_from_args', saved_res)
+
+
+def check_wave1_clear_pending_scope(checks):
+    """3e: config-clear-pending --scope identity clears identity services only and preserves mixed keys."""
+    e = checks.expect
+    rel = 'sso/operations.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_ops_clear')
+    clear_fn = getattr(mod, '_cmd_config_clear_pending', None) if mod else None
+    tok_fn = getattr(mod, '_applied_val_token', None) if mod else None
+    parser_fn = getattr(mod, 'build_parser', None) if mod else None
+    if not (callable(clear_fn) and callable(tok_fn) and callable(parser_fn)):
+        e(False, 'wave1 3e %s: missing clear-pending functions (%s)' % (rel, err or 'missing'))
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, 'auth'), exist_ok=True)
+        os.makedirs(os.path.join(tmp, 'monitoring'), exist_ok=True)
+        Path(tmp, '.env').write_text(
+            'HTTPS_PORT=9443\nIDP_WATCH_INTERVAL_SECONDS=10\nKEYCLOAK_PUBLIC_URL=https://new.example.test/identity\n',
+            encoding='utf-8')
+        Path(tmp, 'monitoring', '.env').write_text('GRAFANA_PORT=3000\n', encoding='utf-8')
+        old_url = 'https://old.example.test/identity'
+        app_path = Path(tmp, 'auth', '.config-applied.json')
+        app_path.write_text(json.dumps({
+            'schema_version': 1,
+            'applied_env': {'HTTPS_PORT': '8443', 'IDP_WATCH_INTERVAL_SECONDS': '5', 'KEYCLOAK_PUBLIC_URL': old_url},
+            'applied_monitoring_env': {'GRAFANA_PORT': '3000'},
+            'pending_services': [
+                {'project': 'krate-kraft', 'service': 'keycloak', 'reason': 'auth_transition'},
+                {'project': 'krate-kraft', 'service': 'keycloak-db', 'reason': 'config_change'},
+                {'project': 'krate-kraft', 'service': 'idp-watch', 'reason': 'config_change'},
+                {'project': 'krate-kraft', 'service': 'proxy', 'reason': 'identity_bootstrap_pending'},
+                {'project': 'krate-kraft', 'service': 'kafka-92', 'reason': 'config_change'},
+                {'project': 'krate-kraft', 'service': 'kafka-ui', 'reason': 'config_change'},
+                {'project': 'krate-kraft-monitoring', 'service': 'grafana', 'reason': 'config_change'},
+            ],
+            'updated_at': None,
+        }), encoding='utf-8')
+        ws = {'source_dir': tmp, 'effective_dir': tmp,
+              'projects': {'cluster': 'krate-kraft', 'monitoring': 'krate-kraft-monitoring'}, 'edition': 'kraft'}
+        saved_res = getattr(mod, '_resolve_ws_from_args', _WAVE1_MISSING)
+        setattr(mod, '_resolve_ws_from_args', lambda _a: ws)
+        try:
+            rc, exc1, _ = _wave1_run(clear_fn, argparse.Namespace(scope='identity'))
+            parsed, exc2, _ = _wave1_run(lambda: parser_fn().parse_args(['config-clear-pending', '--source-dir', tmp, '--scope', 'identity']))
+            tok, exc3, _ = _wave1_run(tok_fn, tmp, 'KEYCLOAK_PUBLIC_URL', old_url)
+            after = json.loads(app_path.read_text(encoding='utf-8')) if app_path.is_file() else {}
+            surv = [(x.get('project'), x.get('service')) for x in (after.get('pending_services') or [])]
+            app_env = after.get('applied_env') or {}
+            e(exc1 is None and rc == 0 and surv == [('krate-kraft', 'kafka-92'), ('krate-kraft', 'kafka-ui'), ('krate-kraft-monitoring', 'grafana')],
+              'wave1 3e %s: --scope identity must clear identity services only' % rel)
+            e(app_env.get('HTTPS_PORT') == '8443' and app_env.get('IDP_WATCH_INTERVAL_SECONDS') == '10'
+              and exc3 is None and app_env.get('KEYCLOAK_PUBLIC_URL') == tok,
+              'wave1 3e %s: --scope identity must refresh only identity-exclusive env keys' % rel)
+            e(exc2 is None and getattr(parsed, 'scope', None) == 'identity',
+              'wave1 3e %s: build_parser must accept --scope identity' % rel)
+        finally:
+            if saved_res is _WAVE1_MISSING:
+                delattr(mod, '_resolve_ws_from_args')
+            else:
+                setattr(mod, '_resolve_ws_from_args', saved_res)
+
+
+def check_wave1_portal_port(checks):
+    """2h: build_portal_urls honors HTTPS_PORT, KAFKA_UI_HTTPS_PORT fallback and KEYCLOAK_PUBLIC_URL origin."""
+    e = checks.expect
+    rel = 'sso/operations.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_ops_portal')
+    portal_fn = getattr(mod, 'build_portal_urls', None) if mod else None
+    if not callable(portal_fn):
+        e(False, 'wave1 2h %s: missing build_portal_urls (%s)' % (rel, err or 'missing'))
+        return
+    for env_in, want_url in (
+        ({}, 'https://localhost/'),
+        ({'KAFKA_UI_HTTPS_PORT': '8443'}, 'https://localhost:8443/'),
+        ({'HTTPS_PORT': '9443', 'KAFKA_UI_HTTPS_PORT': '8443'}, 'https://localhost:9443/'),
+        ({'HTTPS_PORT': '', 'KAFKA_UI_HTTPS_PORT': '8443'}, 'https://localhost:8443/'),
+        ({'HTTPS_PORT': '   ', 'KAFKA_UI_HTTPS_PORT': '8443'}, 'https://localhost/'),
+        ({'KEYCLOAK_PUBLIC_URL': 'https://krate.example.test/identity'}, 'https://krate.example.test/'),
+        ({'KEYCLOAK_PUBLIC_URL': 'http://krate.example.test/identity'}, 'http://krate.example.test/'),
+    ):
+        urls, exc, _ = _wave1_run(portal_fn, env_in, {})
+        e(exc is None and isinstance(urls, dict) and urls.get('kafbat_url') == want_url,
+          'wave1 2h %s: build_portal_urls(%r) must yield %r' % (rel, env_in, want_url))
+
+
+def check_wave1_truststore_pkcs12(checks):
+    """U-11a/U-11b/U-11c: PKCS12 truststore discovery, loading and preflight validation."""
+    e = checks.expect
+    idp_rel = 'sso/idp_watch.py'
+    idp_mod, idp_err = _wave1_load_py(idp_rel, 'krate_wave1_idp_watch')
+    loader_fn = getattr(idp_mod, 'load_truststore_certificates', None) if idp_mod else None
+    if not callable(loader_fn) or shutil.which('openssl') is None:
+        e(False, 'wave1 U-11a %s: missing loader or openssl (%s)' % (idp_rel, idp_err or 'missing'))
+    else:
+        class _Ctx:
+            def __init__(self):
+                self.calls = []
+
+            def load_verify_locations(self, **kw):
+                self.calls.append(kw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _wave1_openssl_in(tmp, 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                              '-nodes', '-days', '1', '-subj', '/CN=wave1', '-keyout', 'k', '-out', 'ca.crt')
+            _wave1_openssl_in(tmp, 'pkcs12', '-export', '-nokeys', '-in', 'ca.crt', '-out', 'm.p12', '-passout', 'pass:')
+            p12_bytes = Path(tmp, 'm.p12').read_bytes()
+            flat_dir = os.path.join(tmp, 'flat')
+            os.makedirs(flat_dir)
+            shutil.copy(os.path.join(tmp, 'ca.crt'), os.path.join(flat_dir, 'ca.crt'))
+            Path(flat_dir, 'good.p12').write_bytes(p12_bytes)
+            Path(flat_dir, 'bad.p12').write_text('invalid', encoding='utf-8')
+            ctx = _Ctx()
+            cnt, exc, _ = _wave1_run(loader_fn, ctx, flat_dir)
+            cafiles = [c.get('cafile') for c in ctx.calls if 'cafile' in c]
+            cadata = [c.get('cadata') for c in ctx.calls if 'cadata' in c]
+            e(exc is None and cnt == 2 and len(cafiles) == 1 and (cafiles[0] or '').endswith('ca.crt')
+              and len(cadata) == 1 and '-----BEGIN CERTIFICATE-----' in (cadata[0] or ''),
+              'wave1 U-11a %s: load_truststore_certificates must load PEM and valid PKCS12 and skip invalid PKCS12' % idp_rel)
+            for sub, fname in (('nested/pfx', 'b.pfx'), ('p12d', 'b.pkcs12'), ('up', 'B.P12')):
+                fdir = os.path.join(tmp, sub)
+                os.makedirs(fdir, exist_ok=True)
+                Path(fdir, fname).write_bytes(p12_bytes)
+                sctx = _Ctx()
+                scnt, sexc, _ = _wave1_run(loader_fn, sctx, os.path.join(tmp, sub.split('/')[0]))
+                scad = [c.get('cadata') for c in sctx.calls if 'cadata' in c]
+                e(sexc is None and scnt == 1 and len(scad) == 1 and '-----BEGIN CERTIFICATE-----' in (scad[0] or ''),
+                  'wave1 U-11a %s: load_truststore_certificates must recursively load %s' % (idp_rel, fname))
+
+    id_rel = 'sso/identity.py'
+    id_mod, id_err = _wave1_load_py(id_rel, 'krate_wave1_identity')
+    ts_fn = getattr(id_mod, 'truststore_files', None) if id_mod else None
+    e(id_mod is not None and getattr(id_mod, 'TRUSTSTORE_SUFFIXES', None) == ('.crt', '.pem', '.p12', '.pfx', '.pkcs12'),
+      'wave1 U-11b %s: TRUSTSTORE_SUFFIXES must include PEM and PKCS12 extensions (%s)' % (id_rel, id_err))
+    if callable(ts_fn):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'sub'))
+            Path(tmp, 'sub', 'a.p12').write_text('x\n', encoding='utf-8')
+            for fn in ('b.pfx', 'c.pkcs12', 'd.crt', 'e.pem'):
+                Path(tmp, fn).write_text('x\n', encoding='utf-8')
+            listed, exc_l, _ = _wave1_run(ts_fn, tmp)
+            names = sorted(Path(x).name for x in (listed or []))
+            e(exc_l is None and names == ['a.p12', 'b.pfx', 'c.pkcs12', 'd.crt', 'e.pem'],
+              'wave1 U-11b %s: truststore_files must recursively list PEM and PKCS12 files' % id_rel)
+
+    pf_rel = 'sso/preflight.py'
+    pf_mod, pf_err = _wave1_load_py(pf_rel, 'krate_wave1_preflight')
+    val_fn = getattr(pf_mod, 'validate_truststores', None) if pf_mod else None
+    pf_cls = getattr(pf_mod, 'Preflight', None) if pf_mod else None
+    if not callable(val_fn) or not isinstance(pf_cls, type):
+        e(False, 'wave1 U-11c %s: missing validate_truststores (%s)' % (pf_rel, pf_err or 'missing'))
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        p_ok, p_bad, p_emp, p_abs = (Path(tmp, n) for n in ('ok', 'bad', 'emp', 'abs'))
+        for d in (p_ok, p_bad, p_emp):
+            td = d / 'auth' / 'keycloak' / 'truststores'
+            td.mkdir(parents=True)
+            os.chmod(td, 0o755)
+        f_ok = p_ok / 'auth' / 'keycloak' / 'truststores' / 'ca.p12'
+        f_ok.write_text('x\n', encoding='utf-8')
+        os.chmod(f_ok, 0o644)
+        f_bad = p_bad / 'auth' / 'keycloak' / 'truststores' / 'notes.txt'
+        f_bad.write_text('x\n', encoding='utf-8')
+        os.chmod(f_bad, 0o644)
+        _, e_ok, _ = _wave1_run(val_fn, p_ok, True)
+        _, e_bad, _ = _wave1_run(val_fn, p_bad, True)
+        _, e_emp, _ = _wave1_run(val_fn, p_emp, True)
+        _, e_req, _ = _wave1_run(val_fn, p_abs, True)
+        _, e_opt, _ = _wave1_run(val_fn, p_abs, False)
+        e(e_ok is None and isinstance(e_bad, pf_cls) and isinstance(e_emp, pf_cls)
+          and isinstance(e_req, pf_cls) and e_opt is None,
+          'wave1 U-11c %s: validate_truststores must accept .p12 and enforce required directory rules' % pf_rel)
+
+
+def check_wave1_perses_reconciler(checks):
+    """U-11d/U-11e: Perses Reconciler touches ledger before apply and Guard handles reconciler=None."""
+    e = checks.expect
+    rel = 'monitoring/perses/sync/perses_sync.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_perses_sync')
+    rec_cls = getattr(mod, 'Reconciler', None) if mod else None
+    grd_cls = getattr(mod, 'Guard', None) if mod else None
+    den_cls = getattr(mod, 'Denied', None) if mod else None
+    if not (isinstance(rec_cls, type) and isinstance(grd_cls, type) and isinstance(den_cls, type)):
+        e(False, 'wave1 U-11d %s: missing Reconciler/Guard (%s)' % (rel, err or 'missing'))
+        e(False, 'wave1 U-11e %s: missing Reconciler/Guard (%s)' % (rel, err or 'missing'))
+        return
+    for role_val in ('viewer', 'admin'):
+        seq = []
+        rec = rec_cls.__new__(rec_cls)
+        rec.settings = {'issuer': 'https://i.example.test', 'verify_ttl': 60}
+        rec.lock = contextlib.nullcontext()
+        rec.verified = {}
+        rec.ledger = argparse.Namespace(touch=lambda _k, _e, s=seq: s.append('touch'))
+
+        def _fail_apply(_n, _sub, _r, s=seq):
+            s.append('apply')
+            raise RuntimeError('apply failed')
+
+        rec.apply = _fail_apply
+        _, exc_r, _ = _wave1_run(rec.ensure, 'n', 's', role_val, 'tok')
+        e(isinstance(exc_r, RuntimeError) and seq == ['touch', 'apply'],
+          'wave1 U-11d %s: Reconciler.ensure must touch ledger before apply for %s' % (rel, role_val))
+
+    grd = grd_cls.__new__(grd_cls)
+    grd.settings = {'mode': 'native', 'issuer': 'https://i.example.test', 'oidc_slug': 'krate',
+                    'viewer_group': 'KRATE_VIEWERS', 'admin_group': 'KRATE_ADMINS',
+                    'groups_max_age': 960, 'verify_ttl': 60}
+    grd.proxy = None
+    grd.reconciler = None
+    grd.perses = argparse.Namespace(request=lambda *_a: (200, [], b'{"access_token": "t"}'))
+    _, e_rk, _ = _wave1_run(grd.revoke_known, 'sub')
+    _, e_rt, err_rt = _wave1_run(grd.revoke_token_holder, 'tok')
+    e(e_rk is None and e_rt is None and err_rt == '',
+      'wave1 U-11e %s: revoke_known and revoke_token_holder must no-op when reconciler is None' % rel)
+    revoked = []
+    grd.revoke_known = revoked.append
+    grd.proof = lambda _c: ('sub', {'AD-OTHER'}, [])
+    _, e_chk, _ = _wave1_run(grd.check, 'GET', '/api/v1/projects', 'c=1')
+    _, e_ref, _ = _wave1_run(grd.refresh, 'c=1', b'')
+    e(isinstance(e_chk, den_cls) and getattr(e_chk, 'status', None) == 403
+      and isinstance(e_ref, den_cls) and getattr(e_ref, 'status', None) == 403 and revoked == [],
+      'wave1 U-11e %s: Guard.check and Guard.refresh must not call revoke_known when reconciler is None' % rel)
+    grd.proof = lambda _c: ('sub', {'KRATE_VIEWERS'}, [])
+    _, e_ok, _ = _wave1_run(grd.refresh, 'c=1', b'')
+    e(e_ok is None, 'wave1 U-11e %s: Guard.refresh must succeed for qualifying user when reconciler is None' % rel)
+
+
+def check_wave1_grafana_retire_rollback(checks):
+    """U-11f: cmd_retire_user restores email and display name when disable fails."""
+    e = checks.expect
+    rel = 'monitoring/grafana-admin.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_grafana_admin')
+    retire_fn = getattr(mod, 'cmd_retire_user', None) if mod else None
+    op_err = getattr(mod, 'OperationError', None) if mod else None
+    suf = getattr(mod, 'DEFAULT_EMAIL_SUFFIX', None) if mod else None
+    if not (callable(retire_fn) and isinstance(op_err, type) and isinstance(suf, str)):
+        e(False, 'wave1 U-11f %s: missing cmd_retire_user (%s)' % (rel, err or 'missing'))
+        return
+
+    class _Api:
+        def __init__(self, users, msg='User disabled', exc=None):
+            self.users = users
+            self.msg = msg
+            self.exc = exc
+            self.calls = []
+
+        def request(self, method, path, body=None):
+            self.calls.append((method, path, body))
+            m = re.fullmatch(r'/api/users\?perpage=(\d+)&page=(\d+)', path)
+            if method == 'GET' and m:
+                pp, pg = int(m.group(1)), int(m.group(2))
+                return 200, self.users[(pg - 1) * pp:pg * pp]
+            if method == 'PUT' and re.fullmatch(r'/api/users/\d+', path):
+                return 200, {'message': 'User updated'}
+            if method == 'POST' and re.fullmatch(r'/api/admin/users/\d+/disable', path):
+                if self.exc is not None:
+                    raise self.exc
+                return 200, {'message': self.msg}
+            raise AssertionError((method, path))
+
+    usr = {'id': 7, 'login': 'u', 'name': 'Wave One User', 'email': 'orig@example.test'}
+    want_put = ('PUT', '/api/users/7', {'email': 'orig@example.test', 'login': 'u', 'name': 'Wave One User'})
+    api1 = _Api([dict(usr)], msg='Nope')
+    _, exc1, _ = _wave1_run(retire_fn, api1, 'u', suf)
+    api2 = _Api([dict(usr)], exc=RuntimeError('boom'))
+    _, exc2, _ = _wave1_run(retire_fn, api2, 'u', suf)
+    api3 = _Api([{'id': 7, 'login': 'u', 'name': ''}], msg='Nope')
+    _, exc3, _ = _wave1_run(retire_fn, api3, 'u', suf)
+    e(isinstance(exc1, op_err) and api1.calls[-1:] == [want_put]
+      and isinstance(exc2, RuntimeError) and api2.calls[-1:] == [want_put]
+      and isinstance(exc3, op_err) and [c[0] for c in api3.calls] == ['GET', 'PUT', 'POST'],
+      'wave1 U-11f %s: cmd_retire_user must roll back email and name on disable failure' % rel)
+
+
+def check_wave1_kafka_tls_chain(checks):
+    """U-9: Kafka broker TLS chain verification and .previous.broker.* lifecycle."""
+    e = checks.expect
+    rel = 'sso/kafka_broker_auth.py'
+    mod, err = _wave1_load_py(rel, 'krate_wave1_kafka_tls')
+    chain_fn = getattr(mod, 'cert_valid_and_chains', None) if mod else None
+    render_fn = getattr(mod, 'render_broker_auth', None) if mod else None
+    renew_fn = getattr(mod, 'renew_kafka_tls', None) if mod else None
+    disc_fn = getattr(mod, 'discard_previous_kafka_tls', None) if mod else None
+    if not (callable(chain_fn) and callable(render_fn) and callable(renew_fn) and callable(disc_fn)) or shutil.which('openssl') is None:
+        e(False, 'wave1 U-9 %s: missing TLS functions or openssl (%s)' % (rel, err or 'missing'))
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        ca_a, ca_b, sh_d = (os.path.join(tmp, n) for n in ('ca_a', 'ca_b', 'sh'))
+        for d, days in ((ca_a, '30'), (ca_b, '30'), (sh_d, '1')):
+            os.makedirs(d)
+            _wave1_openssl_in(d, 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                              '-nodes', '-days', days, '-subj', '/CN=' + os.path.basename(d), '-keyout', 'ca.key', '-out', 'ca.crt')
+        v_ok, _, _ = _wave1_run(chain_fn, os.path.join(ca_a, 'ca.crt'), os.path.join(ca_a, 'ca.crt'))
+        v_exp, _, _ = _wave1_run(chain_fn, os.path.join(sh_d, 'ca.crt'), os.path.join(sh_d, 'ca.crt'), 200000)
+        v_abs, _, _ = _wave1_run(chain_fn, os.path.join(tmp, 'none.crt'), os.path.join(ca_a, 'ca.crt'))
+        e(v_ok is True and v_exp is False and v_abs is False,
+          'wave1 U-9 %s: cert_valid_and_chains must verify CA chain and remaining lifetime' % rel)
+
+        env_f = os.path.join(tmp, 'env')
+        Path(env_f).write_text(
+            'KAFKA_ADMIN_PASSWORD=admin-secret-00000001\nKAFKA_ADVERTISED_HOST=broker.example.test\n'
+            'KAFKA_EXPORTER_SCRAM_PASSWORD=exporter-secret-0001\nKAFKA_INTERBROKER_PASSWORD=interbroker-secret-0001\n'
+            'KAFKA_TLS_KEYSTORE_PASSWORD=keystore-secret-0001\nKEYCLOAK_PUBLIC_URL=https://krate.example.test/identity\n',
+            encoding='utf-8')
+        out_d, tr_a, tr_b = os.path.join(tmp, 'out'), os.path.join(tmp, 'tr_a'), os.path.join(tmp, 'tr_b')
+        _, er1, _ = _wave1_run(render_fn, env_f, 'kraft', out_d, ca_a, tr_a)
+        b_crt = Path(out_d, 'certs', 'broker.crt')
+        b_p12 = Path(out_d, 'certs', 'broker.p12')
+        p_crt = Path(out_d, 'certs', '.previous.broker.crt')
+        p_p12 = Path(out_d, 'certs', '.previous.broker.p12')
+        c_a, _, _ = _wave1_run(chain_fn, str(b_crt), os.path.join(ca_a, 'ca.crt'))
+        c_f, _, _ = _wave1_run(chain_fn, str(b_crt), os.path.join(ca_b, 'ca.crt'))
+        _, er2, _ = _wave1_run(render_fn, env_f, 'kraft', out_d, ca_b, tr_b)
+        c_b, _, _ = _wave1_run(chain_fn, str(b_crt), os.path.join(ca_b, 'ca.crt'))
+        e(er1 is None and er2 is None and c_a is True and c_f is False and c_b is True,
+          'wave1 U-9 %s: render_broker_auth must re-issue leaf when CA changes' % rel)
+
+        p_p12.write_text('p12\n', encoding='utf-8')
+        p_crt.write_text('crt\n', encoding='utf-8')
+        _, ed, _ = _wave1_run(disc_fn, out_d)
+        e(ed is None and not p_p12.exists() and not p_crt.exists(),
+          'wave1 U-9 %s: discard_previous_kafka_tls must remove both .previous.broker.* files' % rel)
+
+        s_p12, s_crt = b_p12.read_bytes(), b_crt.read_bytes()
+        p_p12.write_bytes(s_p12)
+        p_crt.write_bytes(s_crt)
+        _, eren, _ = _wave1_run(renew_fn, env_f, 'kraft', out_d, ca_b)
+        e(eren is None and (b_p12.read_bytes(), b_crt.read_bytes()) != (s_p12, s_crt),
+          'wave1 U-9 %s: renew_kafka_tls must discard byte-equal .previous.broker.* pair and renew' % rel)
+
+        cur_p12, cur_crt = b_p12.read_bytes(), b_crt.read_bytes()
+        for kind_ext in ('crt', 'p12'):
+            p_p12.write_bytes(cur_p12 + (b'\n' if kind_ext == 'p12' else b''))
+            p_crt.write_bytes(cur_crt + (b'\n' if kind_ext == 'crt' else b''))
+            _, eref, _ = _wave1_run(renew_fn, env_f, 'kraft', out_d, ca_b)
+            e(isinstance(eref, ValueError) and 'Previous broker TLS material remains' in str(eref)
+              and (b_p12.read_bytes(), b_crt.read_bytes()) == (cur_p12, cur_crt),
+              'wave1 U-9 %s: renew_kafka_tls must refuse differing .previous.broker.%s' % (rel, kind_ext))
+
+        p_p12.write_text('stale\n', encoding='utf-8')
+        p_crt.write_text('stale\n', encoding='utf-8')
+        _, er3, _ = _wave1_run(render_fn, env_f, 'kraft', out_d, ca_b, tr_b)
+        e(er3 is None and not p_p12.exists() and not p_crt.exists(),
+          'wave1 U-9 %s: render_broker_auth must clean .previous.broker.* files' % rel)
+
+def _required_ids(runner_text, phase_name):
+    """The ids of one REQUIRED_<phase> array, in declaration order."""
+    found = re.search(r'^REQUIRED_%s=\((.*)\)$' % phase_name, runner_text, re.M)
+    return found.group(1).split() if found else []
+
+
+def _runner_owned_ids(runner_text, marker):
+    """The ids the runner records itself, from its own row lines: `ok_if <id> <marker>`, e.g. marker '3 P' or '2 K'.
+
+    The lines are not anchored: a row's `ok_if` follows its `[[ ... ]]; st=$?;` on the same line."""
+    return {found.group(1) for found in re.finditer(r'\bok_if ([A-Z]+\d+) %s\b' % re.escape(marker), runner_text)}
+
+
+def _gate_module(name):
+    """The scripts/gate/<name>.py module, loaded in isolation with pre-call sys.modules and sys.path restored."""
+    gate_dir = str(ROOT / 'scripts/gate')
+    spec = importlib.util.spec_from_file_location(name, ROOT / 'scripts/gate' / (name + '.py'))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    mods_before = dict(sys.modules)
+    path_before = list(sys.path)
+    sys.path.insert(0, gate_dir)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        for added in set(sys.modules) - set(mods_before):
+            sys.modules.pop(added, None)
+        for mod_key, mod_val in mods_before.items():
+            sys.modules[mod_key] = mod_val
+        sys.path[:] = path_before
+    return module
+
+
+def check_helper_inventory_cases(checks):
+    """The gate helpers' CASES hold exactly the inventory ids the runner does not record itself.
+
+    Phase 3: phase3_broker.CASES ∪ the runner's `ok_if P<n> 3 P` ids ∪ {Z3} == REQUIRED_P3, with no id in both
+    halves — one helper invocation runs every CASES row (scripts/gate-identity.sh run_phase3), and the runner's own
+    row lines are P1-P4, P14-P16 and P18.
+    Phase 2: phase2_kafbat.CASES ∪ the runner's `ok_if K<n> 2 K` ids ∪ {M1, M2, Z2} == REQUIRED_P2 ∪ {K17}.
+    K17 is the informational row (`owned by runner`, documented in the guide, deliberately outside REQUIRED_P2), and
+    it is in the helper's CASES so the helper prints it NOT_RUN; its own runner line is not an `ok_if` row. The
+    helper's RUNNER_CASES themselves are CASES members the helper marks NOT_RUN."""
+    e = checks.expect
+    runner_text = (ROOT / 'scripts/gate-identity.sh').read_text()
+    p2 = _gate_module('phase2_kafbat')
+    p3 = _gate_module('phase3_broker')
+    if p2 is None or p3 is None:
+        e(False, 'scripts/gate/phase2_kafbat.py and scripts/gate/phase3_broker.py must be loadable (the CASES pins read them)')
+        return
+    required_p2 = _required_ids(runner_text, 'P2')
+    required_p3 = _required_ids(runner_text, 'P3')
+    e(bool(required_p2) and bool(required_p3),
+      'the runner must declare REQUIRED_P2 and REQUIRED_P3 (the CASES pins would pass vacuously)')
+    helper_p3 = set(p3.CASES)
+    runner_p3 = _runner_owned_ids(runner_text, '3 P')
+    e(not (helper_p3 & runner_p3),
+      f'no P id may be recorded by both the runner and phase3_broker.CASES; got {sorted(helper_p3 & runner_p3)}')
+    covered_p3 = helper_p3 | runner_p3 | {'Z3'}
+    e(covered_p3 == set(required_p3),
+      'phase3_broker.CASES ∪ the runner `ok_if P<n> 3 P` ids ∪ {Z3} must equal REQUIRED_P3; '
+      f'missing {sorted(set(required_p3) - covered_p3)}, unexpected {sorted(covered_p3 - set(required_p3))}')
+    helper_p2 = set(p2.CASES)
+    covered_p2 = helper_p2 | _runner_owned_ids(runner_text, '2 K') | {'M1', 'M2', 'Z2'}
+    wanted_p2 = set(required_p2) | {'K17'}
+    e(covered_p2 == wanted_p2,
+      'phase2_kafbat.CASES ∪ the runner `ok_if K<n> 2 K` ids ∪ {M1, M2, Z2} must equal REQUIRED_P2 plus the '
+      f'informational row K17; missing {sorted(wanted_p2 - covered_p2)}, unexpected {sorted(covered_p2 - wanted_p2)}')
+    e(set(p2.RUNNER_CASES) <= helper_p2,
+      'phase2_kafbat.RUNNER_CASES (rows the helper marks NOT_RUN because the runner owns them) must be CASES members; '
+      f'got {sorted(set(p2.RUNNER_CASES) - helper_p2)} outside')
+
+
+def _guide_criterion_tables(guide_text):
+    """The guide's criterion tables: from the `### S:` heading up to `### AG:` (the receipt tables follow)."""
+    lines = guide_text.splitlines()
+    start = next((index for index, line in enumerate(lines) if line.startswith('### S:')), None)
+    stop = next((index for index, line in enumerate(lines) if line.startswith('### AG:')), None)
+    return lines[start:stop] if start is not None and stop is not None and start < stop else []
+
+
+def _guide_row_ids(lines):
+    """id -> the first cells of the table rows that cover it: single ids, slash lists (M1/M2) and ranges (K2–K26).
+
+    Only the first cell carries ids in the K, P and KA tables; a range row such as `| K2–K26, K31, K32 |` covers
+    every id it spans, so the pin reads the document as written instead of hard-coding the rows it knows."""
+    covered = {}
+    for line in lines:
+        if not line.startswith('|'):
+            continue
+        first = line.strip().strip('|').split('|')[0].strip()
+        for token in first.split(','):
+            token = token.strip()
+            span = re.fullmatch(r'([A-Z]+)(\d+)[–-]([A-Z]+)(\d+)', token)
+            if span is not None:
+                if span.group(1) != span.group(3):
+                    continue
+                found = [span.group(1) + str(number) for number in range(int(span.group(2)), int(span.group(4)) + 1)]
+            elif re.fullmatch(r'[A-Z]+\d+[a-z]?(/[A-Z]+\d+[a-z]?)+', token):
+                found = token.split('/')
+            elif re.fullmatch(r'[A-Z]+\d+[a-z]?', token):
+                found = [token]
+            else:
+                continue
+            for rid in found:
+                covered.setdefault(rid, []).append(first)
+    return covered
+
+
+def check_guide_inventory_rows(checks):
+    """Every id of REQUIRED_P2, REQUIRED_P3 and REQUIRED_P5 has exactly one row in the identity-gate.md criterion
+    tables (a range row such as `| K2–K26, K31, K32 |` covers its members), and no id of those tables is documented
+    without an inventory behind it.
+
+    Two rows are documented outside every REQUIRED array on purpose and are named here: K17 (the informational
+    `owned by runner` row, inside the K2–K26 range) and K37 (the Phase 4a companion-only row). A row no operator can
+    find, a row duplicated so the two disagree, and an id in the guide that no inventory asks for are all errors."""
+    e = checks.expect
+    runner_text = (ROOT / 'scripts/gate-identity.sh').read_text()
+    covered = _guide_row_ids(_guide_criterion_tables((ROOT / 'sso/guides/identity-gate.md').read_text()))
+    e(bool(covered), 'identity-gate.md: no criterion table ids could be parsed (the pin would pass vacuously)')
+    for phase_name in ('P2', 'P3', 'P5'):
+        wanted = _required_ids(runner_text, phase_name)
+        e(bool(wanted), f'the runner must declare REQUIRED_{phase_name} (the pin would pass vacuously)')
+        missing = [rid for rid in wanted if rid not in covered]
+        e(not missing, f'identity-gate.md must carry one row per id of REQUIRED_{phase_name}; missing {missing}')
+        twice = [rid for rid in wanted if len(covered.get(rid, ())) > 1]
+        e(not twice, f'identity-gate.md must carry exactly one row per id of REQUIRED_{phase_name}; duplicated {twice}')
+    informational = ('K17', 'K37')
+    inventory = set()
+    for phase_name in ('P1', 'P2', 'P3', 'P4A', 'P4B', 'P4C', 'P5', 'X'):
+        inventory.update(_required_ids(runner_text, phase_name))
+    strays = sorted(rid for rid in covered
+                    if re.fullmatch(r'(?:K|M|P|KA)\d+|Z[235]', rid) and rid not in inventory and rid not in informational)
+    e(not strays, f'identity-gate.md documents ids that no REQUIRED_ array carries: {strays}')
+
+
+def check_phase5_dcr_secret_scan(checks):
+    """KA16's DCR secrets join the Z5 scan set and the Phase 5 inventory is recorded.
+
+    The 0600 state file carries `client_secret` and `previous_client_secret` (kafka-oauth-client
+    CredentialState.java:161-170); `collect_secrets` reads only `.env` and `monitoring/.env`, so the row registers
+    them with `add_secret` itself inside `ka16_secrets`, from the path `run_phase5` calls before the Z5 scan.
+    Every id of REQUIRED_P5 must be recorded by the slice: an `ok_if <id> 5 KA` line, or — for the leak row — the
+    dispatcher's `leak_scan Z5 5`."""
+    e = checks.expect
+    runner = (ROOT / 'scripts/gate-identity.sh').read_text()
+    secrets_body = function_body(runner, 'ka16_secrets') if '\nka16_secrets() {' in runner else ''
+    phase5_body = function_body(runner, 'run_phase5') if '\nrun_phase5() {' in runner else ''
+    e(bool(secrets_body) and 'client_secret' in secrets_body and 'previous_client_secret' in secrets_body
+      and 'add_secret' in secrets_body,
+      "the KA16 state-file secrets (client_secret, previous_client_secret) must be registered with add_secret so the Z5 scan searches them")
+    e(phase5_body.count('ka16_row ') >= 1,
+      'run_phase5 must call ka16_row (the KA16 row) before the Z5 scan')
+    e(runner.count('ok_if KA16 5 KA') == 1, 'the runner must hold exactly one ok_if KA16 5 KA row')
+    required_p5 = _required_ids(runner, 'P5')
+    e(bool(required_p5), 'the runner must declare REQUIRED_P5 (the pin would pass vacuously)')
+    missing = [rid for rid in required_p5
+               if not (re.search(r'^\s*ok_if %s 5 KA\b' % rid, runner, re.M)
+                       or (rid == 'Z5' and 'leak_scan Z5 5' in runner))]
+    e(not missing, f'every id of REQUIRED_P5 must be recorded by the Phase 5 slice; missing {missing}')
+
+
+def check_no_exec_surfaces(checks):
+    """K35's static half: no service of the three Compose projects mounts the Docker socket or runs with host-level
+    privilege, and the tree's only two host-level constructs are the monitoring exceptions pinned below.
+
+    Scope: kraft/docker-compose.yml, epc/docker-compose.yml and the shared monitoring/docker-compose.yml, rendered
+    (profiles included) so YAML anchors, aliases and long-form volumes are resolved. The monitoring stack is a
+    separate Compose project outside the K35 container census (it counts only containers labelled with the fixture's
+    `com.docker.compose.project`), and it carries two constructs on purpose:
+    - node-exporter runs `pid: host` while it mounts the host's /proc, /sys and / read-only: the node metrics behind
+      the disk-capacity alerts describe the host, so the exporter must read the host's namespaces;
+    - monitoring-init, the one-shot renderer that writes mode-dependent configuration into shared volumes, adds
+      CHOWN, FOWNER and DAC_OVERRIDE (on top of cap_drop: [ALL], read_only, network_mode: none and
+      no-new-privileges) so the files it renders get the owner and mode of the services that consume them.
+    Anything else — a Docker socket mount in any volume form, privileged: true, pid: host, or a capability — is an
+    error naming stack, service and construct."""
+    e = checks.expect
+    stacks = []
+    for edition in EDITIONS:
+        code, rendered = compose_config(ROOT / edition / '.env.template', edition)
+        if not e(code == 0, f'{edition}: Compose rendering failed; run make compose-check'):
+            continue
+        stacks.append((edition, json.loads(rendered)['services']))
+    try:
+        stacks.append(('monitoring', monitoring_services()))
+    except ValueError as exc:
+        e(False, f'monitoring: Compose rendering failed: {exc}')
+    expected = {'kraft': ('keycloak', 'idp-watch'), 'epc': ('keycloak', 'idp-watch'),
+                'monitoring': ('node-exporter', 'monitoring-init', 'oauth2-proxy', 'perses-sync')}
+    for stack, services in stacks:
+        e(bool(services), f'{stack}: no Compose service rendered (the pin would pass vacuously)')
+        missing = [svc_name for svc_name in expected.get(stack, ()) if svc_name not in services]
+        e(not missing, f'{stack}: the render must include the services under every profile; missing {missing}')
+        for name, service in sorted(services.items()):
+            for mount in service.get('volumes') or []:
+                source = mount.get('source', '') if isinstance(mount, dict) else str(mount).split(':')[0]
+                target = mount.get('target', '') if isinstance(mount, dict) else ''.join(str(mount).split(':', 2)[1:2])
+                e('docker.sock' not in source and 'docker.sock' not in target,
+                  f'{stack}/{name}: must not mount the Docker socket; got volume {mount!r}')
+            e(service.get('privileged') is not True, f'{stack}/{name}: must not set privileged: true')
+            host_pid = str(service.get('pid') or '') == 'host'
+            if (stack, name) == ('monitoring', 'node-exporter'):
+                e(host_pid, f'{stack}/{name}: the one pid: host exception must stay on the exporter that reads the host')
+            else:
+                e(not host_pid, f'{stack}/{name}: must not set pid: host')
+            capabilities = service.get('cap_add') or []
+            if (stack, name) == ('monitoring', 'monitoring-init'):
+                e(sorted(capabilities) == ['CHOWN', 'DAC_OVERRIDE', 'FOWNER'],
+                  f'{stack}/{name}: the one cap_add exception must be exactly CHOWN, FOWNER and DAC_OVERRIDE; got {capabilities}')
+            else:
+                e(not capabilities, f'{stack}/{name}: must not add capabilities; got {capabilities}')
+
+
 def main():
     checks = Checks()
     for check in (check_templates, check_realm_contract, check_runtime_contract, check_names, check_compose, check_monitoring_binds,
@@ -12360,7 +13499,11 @@ def main():
                   check_install_home_dir, check_deploy_release, check_rpm_install, check_gen_cert_ip, check_public_cert_permissions,
                   check_renew_db_tls_order, check_summaries, check_realm_reconcile, check_health, check_install_lock,
                   check_broker_apply, check_truststore_env, check_broker_docs, check_mfa_choice, check_mfa_reconcile, check_rotate_stance, check_mfa_docs, check_p18_logic,
-                  check_kafka_auth_plan):
+                  check_kafka_auth_plan,
+                  check_wave1_errexit_and_retry, check_wave1_preset_auth_recovery, check_wave1_identity_deferral, check_wave1_cleanup_ownership, check_wave1_core_cli_guards,
+                  check_wave1_auth_preset_plan, check_wave1_edition_brokers, check_wave1_static_pins, check_wave1_identity_pending, check_wave1_clear_pending_scope,
+                  check_wave1_portal_port, check_wave1_truststore_pkcs12, check_wave1_perses_reconciler, check_wave1_grafana_retire_rollback, check_wave1_kafka_tls_chain,
+                  check_helper_inventory_cases, check_guide_inventory_rows, check_phase5_dcr_secret_scan, check_no_exec_surfaces):
         try:
             check(checks)
         except Exception as exc:  # one failing check must not hide the others

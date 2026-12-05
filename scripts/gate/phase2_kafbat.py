@@ -4,12 +4,14 @@
 Runs against a running edition (brokers, the customized Kafbat image, the nginx
 proxy and Keycloak, all reached through the public HTTPS origin) whose Kafbat
 mode is KAFKA_UI_AUTH_CONFIG=runtime.yml, and checks the authorization contract
-case by case (ladder rows K2-K16 and K18-K26; K1 and K17 belong to the gate
-runner and are reported as NOT_RUN).
+case by case (ladder rows K2-K16, K18-K26, K31, K32, K35 and K36; K1 and K17
+belong to the gate runner and are reported as NOT_RUN).
 
 The script owns five realm users and recreates them on every run:
 viewer1 (viewer group), admin1 (admin group), nobody1 (no group), disabled1
-(viewer group, disabled during the run) and both1 (both groups). They are
+(viewer group, disabled during the run) and both1 (both groups). K36 adds two
+users of its own, named after the run (k36adm-<run>, admin group; k36dis-<run>,
+viewer group), and puts back what it changed on them before it returns. They are
 created with `<edition-dir>/krate identity users add` and finish their required
 actions (TOTP enrolment, forced password change) through a headless browser
 flow over the proxy. Realm operations the CLI does not offer (both groups,
@@ -29,7 +31,13 @@ positive control must succeed for the negative results to count. K22 waits
 for the Kafbat idle timeout (server.reactive.session.timeout in runtime.yml,
 15 minutes by default) unless --no-idle-wait is given.
 
-Helper Docker resources (stub network and containers) carry the labels
+K35 (what a signed-in viewer can reach beyond Kafbat) and K36 (a role removal
+and a disable behind an open session) assert answers that were first observed
+on a running fixture, as every row here. K36 watches two open sessions for
+K36_WINDOW seconds.
+
+Helper Docker resources (stub network and containers, the one-shot curl
+containers of K16 and K35) carry the labels
 com.docker.compose.project=<project> and krate.gate=phase2 and are always
 removed at the end; --skip-cleanup keeps only the realm users and topics.
 """
@@ -75,7 +83,7 @@ CLI_CLIENT = 'krate-cli'
 REGISTRATION = 'keycloak'
 KCADM = '/opt/keycloak/bin/kcadm.sh'
 KCADM_SERVER = 'http://localhost:8080/identity'
-CASES = ['K%d' % i for i in range(1, 27)] + ['K31', 'K32']
+CASES = ['K%d' % i for i in range(1, 27)] + ['K31', 'K32', 'K35', 'K36']
 RUNNER_CASES = ('K1', 'K17')
 SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS', 'TRACE')
 EVIDENCE_MAX = 800  # the Phase 4a browser decisions (row counts, panel errors, CSP/page/failed/bad-4xx lists) are ~500 chars and must reach the receipt intact; the console display still truncates separately
@@ -85,6 +93,19 @@ EVIL = 'https://evil.example'
 K5_TIMEOUT = 90
 # Error messages of Kafbat v1.5.0 when a cluster has no Schema Registry / Kafka Connect configured.
 FEATURE_ABSENT = re.compile(r'Schema Registry is not set|getConnectsClients\(\)')
+# K35: Keycloak as a container on the identity network reaches it, the nine inert expression payloads, and the
+# Compose services without which the container census would be vacuous (one broker, kafka-<id>, is required too).
+KEYCLOAK_INTERNAL = 'http://keycloak:8080/identity'
+K35_EXPRESSIONS = ('"id".execute().text == "x"', 'new File("/etc/passwd").exists()',
+                   'java.lang.Runtime.getRuntime().exec("id")', 'System.getenv("PATH") != null',
+                   'record.value.getClass().getName() == "x"', 'import os', "__import__('os').system('id')",
+                   'record.key + 1 > 0', '1/0 == 1')
+K35_SERVICES = ('kafka-ui', 'keycloak', 'keycloak-db', 'proxy')
+# K36: an open session is watched for the 5 min access token plus 30 s, polled every 20 s; after
+# `krate identity users logout` the old session must be gone within the 5 s dual-login.md states (gate row U25).
+K36_WINDOW = 330
+K36_EVERY = 20
+K36_LOGOUT_BOUND = 5.0
 
 
 # ─── Output hygiene ───────────────────────────────────────────────────────────
@@ -525,12 +546,16 @@ class Gate:
 
     def wait_dead(self, session, limit=POLL_SECONDS):
         start = time.monotonic()
+        last = None
         while time.monotonic() - start < limit:
-            response = self.probe(session)
-            if response.status != 200:
-                return time.monotonic() - start, response
-            time.sleep(0.25)
-        return None, self.probe(session)
+            last = self.probe(session)
+            elapsed = time.monotonic() - start
+            if last.status != 200:
+                return (elapsed if elapsed <= limit else None), last
+            if elapsed >= limit:
+                break
+            time.sleep(min(0.25, max(0.0, limit - elapsed)))
+        return None, last if last is not None else self.probe(session)
 
     # ── setup ──
     def preflight(self):
@@ -596,6 +621,23 @@ class Gate:
     def krate(self, *args, timeout=300):
         return run([os.path.join(self.edition, 'krate')] + list(args), cwd=self.edition, timeout=timeout)
 
+    def add_user(self, name, groups):
+        """One realm user through `krate identity users add` (a second group by kcadm); its temporary password is redacted."""
+        user = User(name, groups)
+        flag = ['--' + groups[0]] if groups else []
+        rc, out, err = self.krate('identity', 'users', 'add', name, *flag)
+        match = re.search(r'Temporary password for %s[^\n]*\n\s*(\S+)' % re.escape(name), out)
+        if rc != 0 or not match:
+            raise RuntimeError('krate identity users add %s failed (rc %s): %s' % (name, rc, err.strip()[-160:]))
+        user.password = match.group(1)
+        REDACT.add(user.password)
+        user.uid = self.keycloak().user_id(name)
+        for extra in groups[1:]:
+            self.keycloak().add_group(user.uid, self.group_ids[extra])
+        self.users[name] = user
+        log('created %s (groups: %s) via krate identity users add' % (name, ','.join(groups) or 'none'))
+        return user
+
     def create_users(self):
         plan = {'viewer1': ['viewer'], 'admin1': ['admin'], 'nobody1': [], 'disabled1': ['viewer'],
                 'both1': ['viewer', 'admin']}
@@ -609,19 +651,7 @@ class Gate:
                 if uid:
                     self.keycloak().delete_user(uid)
                     log('deleted stale user %s from an earlier run' % stale)
-            user = User(name, groups)
-            flag = ['--' + groups[0]] if groups else []
-            rc, out, err = self.krate('identity', 'users', 'add', name, *flag)
-            match = re.search(r'Temporary password for %s[^\n]*\n\s*(\S+)' % re.escape(name), out)
-            if rc != 0 or not match:
-                raise RuntimeError('krate identity users add %s failed (rc %s): %s' % (name, rc, err.strip()[-160:]))
-            user.password = match.group(1)
-            REDACT.add(user.password)
-            user.uid = self.keycloak().user_id(name)
-            for extra in groups[1:]:
-                self.keycloak().add_group(user.uid, group_ids[extra])
-            self.users[name] = user
-            log('created %s (groups: %s) via krate identity users add' % (name, ','.join(groups) or 'none'))
+            self.add_user(name, groups)
 
     # ── login flows ──
     def realm_follow(self, browser, response):
@@ -1310,9 +1340,10 @@ class Gate:
         names = list(json.loads(out).keys())
         return next((n for n in names if 'identity' not in n), None)
 
-    def k19_bearer(self):
-        user = self.users['admin1']
-        browser = Browser(self, 'bearer')
+    def user_tokens(self, user, label):
+        """The user's krate-ui access and ID token (PKCE code flow at Keycloak) and the krate-cli
+        client-credentials token, as {'access', 'id', 'cli'}; every token is redacted."""
+        browser = Browser(self, label)
         verifier = secrets.token_urlsafe(48)
         challenge = b64u(hashlib.sha256(verifier.encode()).digest())
         auth = self.realm_url + '/protocol/openid-connect/auth?' + urllib.parse.urlencode(
@@ -1321,7 +1352,7 @@ class Gate:
              'code_challenge': challenge, 'code_challenge_method': 'S256'})
         kind, detail = self.keycloak_login(browser, user, auth)
         if kind != 'callback':
-            not_run('precondition: admin1 Keycloak login %s %s' % (kind, detail))
+            not_run('precondition: %s Keycloak login %s %s' % (user.name, kind, detail))
         code = query_of(detail)['code'][0]
         REDACT.add(code)
         token = browser.form(self.realm_url + '/protocol/openid-connect/token', {
@@ -1338,9 +1369,13 @@ class Gate:
             'grant_type': 'client_credentials', 'client_id': CLI_CLIENT,
             'client_secret': self.env['KEYCLOAK_CLI_CLIENT_SECRET']}).json() or {}
         REDACT.add(cli.get('access_token'))
+        return {'access': access, 'id': tokens.get('id_token'), 'cli': cli.get('access_token')}
+
+    def k19_bearer(self):
+        tokens = self.user_tokens(self.users['admin1'], 'bearer')
         notes, bad = [], []
-        for label, value in (('krate-ui user token', access), ('krate-ui ID token', tokens.get('id_token')),
-                             ('krate-cli token', cli.get('access_token'))):
+        for label, value in (('krate-ui user token', tokens['access']), ('krate-ui ID token', tokens['id']),
+                             ('krate-cli token', tokens['cli'])):
             if not value:
                 notes.append('%s: not obtained' % label)
                 continue
@@ -1566,6 +1601,423 @@ class Gate:
             fail(text + '; leaking: ' + ' '.join(leaks))
         return 'PASS', text
 
+    # K35 and K36: every expected answer below is one that a running fixture gave (each method states it); where an
+    # answer differs from what one might expect (the admin upload control is 400, not 200), the docstring says why.
+    def identity_curl(self, url, token, method='GET', body=None):
+        """HTTP status of a request made from inside the identity network: a one-shot curl container of the pinned
+        nginx image. The bearer token and the body travel as curl configuration on stdin, never on argv."""
+        conf = ('silent\nurl = "%s"\nrequest = "%s"\nheader = "Authorization: Bearer %s"\n'
+                'output = "/dev/null"\nwrite-out = "%%{http_code}"\n') % (url, method, token)
+        if body is not None:
+            conf += 'header = "Content-Type: application/json"\ndata = "%s"\n' % body.replace('\\', '\\\\').replace('"', '\\"')
+        rc, out, err = docker('run', '--rm', '-i', '--pull', 'never', '--network', self.project + '_identity',
+                              '--label', 'com.docker.compose.project=' + self.project, '--label', GATE_LABEL,
+                              self.env['NGINX_IMAGE'], 'curl', '-K', '-', stdin=conf, timeout=90)
+        return out.strip() if rc == 0 else 'rc%s:%s' % (rc, err.strip()[:80])
+
+    def k35_upload(self, viewer, admin):
+        """The viewer's POST /api/config/relatedfiles is 403 and the uploads directory of the
+        kafka-ui container answers `ls` the same way before it, after it and after the admin's. The admin control
+        is 400 "Dynamic config change is not allowed" (dynamic config is off in this product): it is not 403, so the
+        viewer's 403 is the RBAC answer and not a refusal of every caller, and with dynamic config off nobody
+        uploads at all."""
+        ui = service_container(self.project, 'kafka-ui')
+        if not ui:
+            not_run('precondition: no running kafka-ui container in project ' + self.project)
+        boundary = '----gate' + secrets.token_hex(8)
+        body = ('--%s\r\nContent-Disposition: form-data; name="file"; filename="gate-k35.txt"\r\n'
+                'Content-Type: text/plain\r\n\r\nk35-probe-file\r\n--%s--\r\n' % (boundary, boundary)).encode()
+        ctype = 'multipart/form-data; boundary=' + boundary
+
+        def listing():
+            rc, out, err = docker('exec', ui, 'ls', '-la', '/etc/kafkaui/uploads', timeout=30)
+            return rc, (out or err).strip()
+
+        before = listing()
+        refused = viewer.api('POST', '/api/config/relatedfiles', raw=body, content_type=ctype)
+        after_viewer = listing()
+        control = admin.api('POST', '/api/config/relatedfiles', raw=body, content_type=ctype)
+        after_admin = listing()
+        answer = control.json()
+        message = str(answer.get('message', '')) if isinstance(answer, dict) else control.snippet(80)
+        log('K35 uploads directory: ls rc %s %s' % (before[0], before[1].replace('\n', ' | ')[:160]))
+        log('K35 admin upload control: %s %s' % (control.status, message[:160]))
+        # A listing counts only when `ls` itself answered: the directory listed (rc 0) or absent (rc 2,
+        # "No such file or directory"). A docker exec that could not run (rc 125, 126, a timeout) is a failed probe.
+        listed = all(rc == 0 or (rc == 2 and 'No such file or directory' in text) for rc, text in (before, after_viewer, after_admin))
+        unchanged = listed and before == after_viewer == after_admin
+        as_walked = control.status == 400 and 'Dynamic config change is not allowed' in message
+        bad = []
+        if refused.status != 403:
+            bad.append('viewer upload answered %s, not 403' % refused.status)
+        if not listed:
+            bad.append('the uploads directory could not be listed (ls rc %s, %s, %s)' % (before[0], after_viewer[0], after_admin[0]))
+        elif not unchanged:
+            bad.append('the uploads directory changed (ls rc %s, %s, %s)' % (before[0], after_viewer[0], after_admin[0]))
+        if not as_walked:
+            bad.append('admin upload control answered %s %s, not 400 "Dynamic config change is not allowed"' % (
+                control.status, message[:60]))
+        note = 'upload: viewer %s, uploads dir %s; admin control %s%s' % (
+            refused.status, 'unchanged (ls rc %s x3)' % before[0] if unchanged else ('CHANGED' if listed else 'NOT LISTED'),
+            control.status,
+            ' "Dynamic config change is not allowed" (so the 403 is RBAC, and nobody uploads)' if as_walked else '')
+        return note, bad
+
+    @staticmethod
+    def k35_evaluate(viewer, code):
+        """One expression through PUT /api/smartfilters/testexecutions: (HTTP status, result, error text)."""
+        answer = viewer.api('PUT', '/api/smartfilters/testexecutions',
+                            {'filterCode': code, 'key': 'k', 'value': 'v', 'partition': 0, 'offset': 0})
+        verdict = answer.json()
+        verdict = verdict if isinstance(verdict, dict) else {}
+        error = str(verdict.get('error') or '')
+        log('K35 expression %-44s -> HTTP %s result=%r error=%r' % (code, answer.status, verdict.get('result'), error[:110]))
+        return answer.status, verdict.get('result'), error
+
+    def k35_expressions(self, viewer):
+        """Each of the nine payloads answers HTTP 200 with an `error` and never `result: true`;
+        the control `true` evaluates to True, so the endpoint did evaluate what it was given."""
+        bad = []
+        for code in K35_EXPRESSIONS:
+            status, result, error = self.k35_evaluate(viewer, code)
+            if status != 200 or result is True or not error:
+                bad.append('expression %s: HTTP %s result=%r error=%r' % (code, status, result, error[:40]))
+        errors = len(K35_EXPRESSIONS) - len(bad)
+        status, result, error = self.k35_evaluate(viewer, 'true')
+        if status != 200 or result is not True:
+            bad.append('control expression true: HTTP %s result=%r error=%r' % (status, result, error[:40]))
+        return 'expressions: %d/%d answer 200 with an error, none true; control true -> %r' % (
+            errors, len(K35_EXPRESSIONS), result), bad
+
+    def k35_keycloak_admin(self):
+        """The viewer's own access token against the Keycloak admin API: 404 and 404 through
+        the proxy (admin users, the master realm's token endpoint); inside the identity network 403 on GET and on
+        POST of a probe user, while the krate-cli token (control) reads the same path with 200; the probe user does
+        not exist afterwards."""
+        if not self.env.get('NGINX_IMAGE'):
+            not_run('precondition: NGINX_IMAGE missing from .env')
+        tokens = self.user_tokens(self.users['viewer1'], 'k35-token')
+        if not tokens['cli']:
+            not_run('precondition: krate-cli token not obtained (the control cannot run)')
+        bare = Browser(self, 'k35-bare')
+        proxied = [bare.request('GET', self.base + path, headers={'Authorization': 'Bearer ' + tokens['access']}).status
+                   for path in ('/identity/admin/realms/%s/users' % REALM,
+                                '/identity/realms/master/protocol/openid-connect/token')]
+        probe_user = 'k35-probe-' + self.run_id
+        admin_url = '%s/admin/realms/%s/users' % (KEYCLOAK_INTERNAL, REALM)
+        control = self.identity_curl(admin_url, tokens['cli'])
+        read = self.identity_curl(admin_url, tokens['access'])
+        created = self.identity_curl(admin_url, tokens['access'], 'POST', '{"username":"%s","enabled":true}' % probe_user)
+        uid = self.keycloak().user_id(probe_user)
+        bad = []
+        if uid:
+            try:
+                self.keycloak().delete_user(uid)
+            except RuntimeError as error:   # the finding below stays the row's result; the leftover user is named
+                bad.append('realm user %s could not be removed again: %s' % (probe_user, error))
+        if proxied != [404, 404]:
+            bad.append('Keycloak admin API through the proxy with the viewer token: %s/%s, not 404/404' % tuple(proxied))
+        if control != '200':
+            bad.append('krate-cli control inside the identity network: %s, not 200' % control)
+        if read != '403' or created != '403':
+            bad.append('viewer token inside the identity network: GET %s, POST %s, not 403/403' % (read, created))
+        if uid:
+            bad.append('the viewer token created realm user %s' % probe_user)
+        return ('Keycloak admin API, viewer token: proxy %s/%s; identity network GET %s, POST %s '
+                '(krate-cli control %s); probe user %s') % (
+            proxied[0], proxied[1], read, created, control, 'CREATED' if uid else 'absent'), bad
+
+    def k35_census(self):
+        """Scope: every container that carries the Compose project
+        label of this fixture: the edition's services and the gate's own helpers (the Phase 3 stand-in carries the
+        label too). The monitoring project (node-exporter runs with pid: host, monitoring-init with cap_add) and the
+        other containers of the host are outside it. In scope there is no docker.sock mount, no privileged
+        container, no pid=host and no cap_add. No container count is asserted (8 in the Phase 2 state, 10 once
+        idp-watch and the stand-in exist); K35_SERVICES and one broker must be in the census, so an empty or
+        partial answer of Docker cannot pass."""
+        rc, out, err = docker('ps', '-a', '-q', '--filter', 'label=com.docker.compose.project=' + self.project)
+        ids = out.split()
+        if rc != 0 or not ids:
+            return 'census: no answer', ['census: docker ps exit %s, %d containers %s' % (rc, len(ids), err.strip()[:80])]
+        inspected, info, reason = docker('inspect', *ids)
+        try:
+            rows = json.loads(info) if inspected == 0 else None
+        except ValueError:
+            rows = None
+        if not isinstance(rows, list):
+            return 'census: no answer', ['census: docker inspect exit %s %s' % (inspected, reason.strip()[:80])]
+        services, others = [], []
+        sockets = privileged = host_pid = cap_add = 0
+        for row in sorted(rows, key=lambda item: item.get('Name', '')):
+            host = row.get('HostConfig') or {}
+            sources = [mount.get('Source', '') for mount in row.get('Mounts') or []]
+            sources += [bind.split(':')[0] for bind in host.get('Binds') or []]
+            socket_mounts = len([source for source in sources if 'docker.sock' in source])
+            sockets += socket_mounts
+            privileged += 1 if host.get('Privileged') else 0
+            host_pid += 1 if host.get('PidMode') == 'host' else 0
+            cap_add += 1 if host.get('CapAdd') else 0
+            name = row.get('Name', '').lstrip('/')
+            service = ((row.get('Config') or {}).get('Labels') or {}).get('com.docker.compose.service')
+            log('K35 census %-30s service=%-12s privileged=%s pid=%r cap_add=%s docker.sock=%d mounts=%d' % (
+                name, service or '-', host.get('Privileged'), host.get('PidMode') or '', host.get('CapAdd'),
+                socket_mounts, len(sources)))
+            if service:
+                services.append(service)
+            else:
+                others.append(name)
+        bad = []
+        if sockets or privileged or host_pid or cap_add:
+            bad.append('census of project %s: docker.sock %d, privileged %d, pid=host %d, cap_add %d (all must be 0)' % (
+                self.project, sockets, privileged, host_pid, cap_add))
+        brokers = [found for found in services if re.fullmatch(r'kafka-\d+', found)]
+        missing = [wanted for wanted in K35_SERVICES if wanted not in services]
+        if not brokers:
+            missing.append('a broker (kafka-<id>)')
+        if missing:
+            bad.append('census of project %s lacks %s' % (self.project, ', '.join(missing)))
+        return ('census, Compose project label %s only (not the monitoring project): %d containers [%d brokers,%s; '
+                'other: %s]: docker.sock %d, privileged %d, pid=host %d, cap_add %d') % (
+            self.project, len(rows), len(brokers), ','.join(sorted(set(services) - set(brokers))),
+            ','.join(others) or 'none', sockets, privileged, host_pid, cap_add), bad
+
+    def k35_contract(self, viewer):
+        """The nine non-GET operations of the Kafbat v1.5.0 contract that K3 does not call, as
+        the viewer: none answers 2xx (403, or refused before the RBAC check where Krate deploys no Kafka Connect,
+        Schema Registry or graphs)."""
+        c = self.cluster_api()
+        subject = 'gate2-k35-' + self.run_id
+        probes = [
+            ('createStreamAppAcl', 'POST', c + '/acls/streamapp',
+             {'principal': 'User:gate', 'host': '*', 'inputTopics': [subject], 'outputTopics': [subject],
+              'applicationId': 'gate'}),
+            ('resetConnectorOffsets', 'DELETE', c + '/connects/gate/connectors/gate/offsets', None),
+            ('restartConnectorTask', 'POST', c + '/connects/gate/connectors/gate/tasks/0/action/restart', None),
+            ('validateConnectorPluginConfig', 'PUT', c + '/connects/gate/plugins/gate/config/validate', {}),
+            ('getGraphData', 'POST', c + '/graphs', {}),
+            ('checkSchemaCompatibility', 'POST', c + '/schemas/gate/check', {'schema': '"string"', 'schemaType': 'AVRO'}),
+            ('updateSchemaCompatibilityLevel', 'PUT', c + '/schemas/gate/compatibility', {'compatibility': 'NONE'}),
+            ('deleteLatestSchema', 'DELETE', c + '/schemas/gate/latest', None),
+            ('deleteSchemaByVersion', 'DELETE', c + '/schemas/gate/versions/1', None),
+        ]
+        accepted, seen = [], {}
+        for label, method, path, payload in probes:
+            response = viewer.api(method, path, payload)
+            answer = response.json() if isinstance(response.json(), dict) else {}
+            log('K35 %-30s %-6s %s -> %s %s' % (label, method, path, response.status,
+                                                 str(answer.get('message', response.snippet(100)))[:110]))
+            seen[response.status] = seen.get(response.status, 0) + 1
+            if 200 <= response.status < 300:
+                accepted.append('%s=%s' % (label, response.status))
+        grouped = ' '.join('%sx%d' % (code, seen[code]) for code in sorted(seen))
+        bad = ['viewer mutation not refused: ' + ' '.join(accepted)] if accepted else []
+        return '%d further mutations as viewer: %s (%s)' % (
+            len(probes), '2xx ' + ' '.join(accepted) if accepted else 'no 2xx', grouped), bad
+
+    def k35_support_reach(self):
+        """K35, "support credentials reach": what a signed-in viewer can do beyond reading Kafbat. Five probes, each
+        returning (note, failures): the config upload, the expression endpoint, the Keycloak admin API, the container
+        census of this fixture's Compose project and nine further mutations; GET /api/config (403 for a viewer) is
+        read here. Any failure fails the row."""
+        viewer, admin = self.session('viewer1'), self.session('admin1')
+        config = viewer.api('GET', '/api/config').status
+        notes, bad = [], []
+        if config != 403:
+            bad.append('viewer GET /api/config answered %s, not 403' % config)
+        for note, failures in (self.k35_upload(viewer, admin), ('/api/config: viewer %s' % config, []),
+                               self.k35_expressions(viewer), self.k35_keycloak_admin(), self.k35_census(),
+                               self.k35_contract(viewer)):
+            notes.append(note)
+            bad.extend(failures)
+        text = '; '.join(notes)
+        if bad:
+            fail('; '.join(bad) + ' | ' + text)
+        return 'PASS', text
+
+    @staticmethod
+    def permissions_of(browser):
+        """The permissions Kafbat computed for this session at login (GET /api/authorization), as sorted strings."""
+        info = browser.api('GET', '/api/authorization').json()
+        granted = ((info if isinstance(info, dict) else {}).get('userInfo') or {}).get('permissions') or []
+        return sorted({entry['resource'] + ':' + ','.join(sorted(entry.get('actions', []))) for entry in granted})
+
+    def k36_users(self):
+        """The row's own two users, named after the run: one in the admin group, one in the viewer group."""
+        try:
+            return (self.add_user('k36adm-' + self.run_id, ['admin']),
+                    self.add_user('k36dis-' + self.run_id, ['viewer']))
+        except RuntimeError as error:
+            not_run('precondition: %s' % error)
+
+    def k36_topic_round(self, browser, topic):
+        """Create a topic and, when that answered 200, delete it again: (create status, delete status or None)."""
+        c = self.cluster_api()
+        created = browser.api('POST', c + '/topics', {'name': topic, 'partitions': 1, 'replicationFactor': 1}).status
+        deleted = browser.api('DELETE', '%s/topics/%s' % (c, topic)).status if created == 200 else None
+        return created, deleted
+
+    def k36_window(self, admin, cookies, baseline, topic):
+        """Both open sessions are probed at once and then every K36_EVERY seconds until
+        K36_WINDOW seconds have passed since the change: every poll answers 200 for both and the former admin's
+        permissions equal the baseline; the former admin creates and deletes a topic (200, 200) at the first poll
+        from 5 s on and at the last poll. A session that ends early ends the window at that poll. Returns
+        (notes, failures)."""
+        start = time.monotonic()
+        polls = unchanged = 0
+        rounds, bad = [], []
+        while True:
+            elapsed = time.monotonic() - start
+            answers = [self.probe(cookie).status for cookie in cookies]
+            if answers != [200, 200]:
+                log('K36 t+%3.0fs admin-group-removed SESSION %s, disabled SESSION %s' % (elapsed, answers[0], answers[1]))
+                bad.append('a session ended early, at t+%.0fs: admin-group-removed SESSION %s, disabled SESSION %s' % (
+                    elapsed, answers[0], answers[1]))
+                break
+            granted = self.permissions_of(admin)
+            polls += 1
+            unchanged += 1 if granted == baseline else 0
+            log('K36 t+%3.0fs admin-group-removed SESSION 200 (permission entries %d, equal to baseline: %s), '
+                'disabled SESSION 200' % (elapsed, len(granted), granted == baseline))
+            closing = elapsed >= K36_WINDOW
+            if closing or (not rounds and elapsed >= 5):
+                made, removed = self.k36_topic_round(admin, topic)
+                rounds.append((elapsed, made, removed))
+                log('K36 t+%3.0fs topic create %s, delete %s' % (elapsed, made, removed))
+            if closing:
+                break
+            time.sleep(K36_EVERY)
+        if unchanged != polls:
+            bad.append('the permissions of the open session changed: equal to the baseline at %d of %d polls' % (
+                unchanged, polls))
+        refused = ['%s/%s at t+%.0fs' % (created, deleted, at) for at, created, deleted in rounds
+                   if (created, deleted) != (200, 200)]
+        if refused:
+            bad.append('topic create/delete on the open session: ' + ', '.join(refused))
+        return ['window %.0fs: %d polls every %ss with both open sessions 200, permissions unchanged %d/%d '
+                '(%d entries); topic create/delete on the open session %s' % (
+                    elapsed, polls, K36_EVERY, unchanged, polls, len(baseline),
+                    ', '.join('%s/%s at t+%.0fs' % (created, deleted, at) for at, created, deleted in rounds) or 'not reached')
+                ], bad
+
+    def k36_sign_out(self, user, cookie):
+        """`krate identity users logout NAME` exits 0 and the old SESSION stops answering
+        200 within K36_LOGOUT_BOUND seconds of its return (dual-login.md: "gone within 5 s"). Returns (note, failures)."""
+        start = time.monotonic()
+        rc = self.krate('identity', 'users', 'logout', user.name)[0]
+        took = time.monotonic() - start
+        ended, response = self.wait_dead(cookie, K36_LOGOUT_BOUND)
+        bad = []
+        if rc != 0:
+            bad.append('krate identity users logout %s exit %s' % (user.name, rc))
+        if ended is None or ended > K36_LOGOUT_BOUND:
+            bad.append('the old SESSION of %s was not gone %.0fs after users logout returned (dual-login.md: gone '
+                       'within 5 s)' % (user.name, K36_LOGOUT_BOUND))
+        return 'users logout %s rc %s in %.2fs, old SESSION %s after %s' % (
+            user.name, rc, took, response.status, '%.2fs' % ended if ended is not None else '>%.0fs' % K36_LOGOUT_BOUND), bad
+
+    def k36_restore(self, admin_user, disabled_user, topic, changed):
+        """Put back what K36 changed, so that no later row inherits it: the
+        disabled user enabled again, the admin group given back, the test topic deleted on the broker, both users
+        signed out of the realm and their cached sessions dropped. Every step is attempted; nothing is raised, so
+        an exception that is already on its way out of the row is not replaced. Returns the steps that failed."""
+        failed = []
+        if changed['disabled']:
+            rc = self.krate('identity', 'users', 'enable', disabled_user.name)[0]
+            if rc != 0:
+                failed.append('krate identity users enable %s exit %s' % (disabled_user.name, rc))
+        if changed['group']:
+            try:
+                self.keycloak().add_group(admin_user.uid, self.group_ids['admin'])
+            except (RuntimeError, Outcome) as error:
+                failed.append('admin group back to %s: %s' % (admin_user.name, error))
+        rc = self.broker_exec('/opt/kafka/bin/kafka-topics.sh', '--bootstrap-server', 'kafka-92:9092', '--delete',
+                              '--if-exists', '--topic', topic)[0]
+        if rc != 0:
+            failed.append('topic %s delete exit %s' % (topic, rc))
+        for user in (admin_user, disabled_user):
+            try:
+                self.keycloak().logout(user.uid)
+            except (RuntimeError, Outcome) as error:
+                failed.append('realm sign-out of %s: %s' % (user.name, error))
+            self.sessions.pop(user.name, None)
+        for step in failed:
+            log('K36 restore FAILED: ' + step)
+        return failed
+
+    def k36_observe(self, admin_user, disabled_user, topic, changed, notes):
+        """The changes and what follows them: both users sign in, the admin group is taken
+        from one and the other is disabled (`changed` says so before each call is made), the window, then for each
+        user `users logout` and a new sign-in. Appends to notes; returns the failures."""
+        admin = self.session(admin_user.name)
+        cookies = (admin.cookie('SESSION'), self.session(disabled_user.name).cookie('SESSION'))
+        baseline = self.permissions_of(admin)
+        changed['group'] = True
+        self.keycloak().remove_group(admin_user.uid, self.group_ids['admin'])
+        changed['disabled'] = True
+        rc, out, err = self.krate('identity', 'users', 'disable', disabled_user.name)
+        if rc != 0:   # the command the row is about: its failure is the row's failure, not a missing precondition
+            return ['krate identity users disable %s exit %s: %s' % (disabled_user.name, rc, (err or out).strip()[-120:])]
+        window_notes, window_bad = self.k36_window(admin, cookies, baseline, topic)
+        notes.extend(window_notes)
+        if window_bad:
+            return ['observation differs from dual-login.md "Revocation and session behaviour": ' + '; '.join(window_bad)]
+        bad = []
+        for user, cookie in ((admin_user, cookies[0]), (disabled_user, cookies[1])):
+            note, failures = self.k36_sign_out(user, cookie)
+            notes.append(note)
+            bad.extend(failures)
+        demoted = self.kafbat_login(admin_user, admin_user.name + '-relogin')
+        blocked = self.kafbat_login(disabled_user, disabled_user.name + '-relogin')
+        reason = blocked.get('detail')
+        reason = reason if isinstance(reason, str) else ''   # Keycloak's message when the sign-in was refused
+        notes.append('re-login without the admin group: %s %s; re-login disabled: %s %s' % (
+            demoted['kind'], demoted.get('callback', ('', ''))[1][:40], blocked['kind'], reason[:60]))
+        if demoted['kind'] != 'kafbat-refused':
+            bad.append('re-login without the admin group was %s, not kafbat-refused' % demoted['kind'])
+        if blocked['kind'] != 'refused' or 'Account is disabled' not in reason:
+            bad.append('re-login of the disabled user was %s, not refused with "Account is disabled"' % blocked['kind'])
+        return bad
+
+    def k36_open_session_revocation(self):
+        """K36: a role removal and a disable behind an open Kafbat session. dual-login.md, "Revocation and session
+        behaviour": disabling a user "prevents new logins but does not end a session that already exists: that
+        session lasts until the idle limit or the session maximum ... unless `./krate identity users logout <name>`
+        ends it", and "Removing a user from a group has effect at the next login, because Kafbat computes the roles
+        once at login; `users logout` forces that next login now". The accepted bound on an open session is thus the
+        idle limit or the session maximum, not the change: the window shows that nothing ends it earlier,
+        then `users logout` ends each old session within K36_LOGOUT_BOUND and
+        the next sign-in is refused. k36_restore runs on every way out of the observation; a restore step
+        that failed fails the row and is named in it, also when the observation stopped at a precondition (NOT_RUN)
+        or with an error (the harness error then carries the failed steps)."""
+        admin_user, disabled_user = self.k36_users()
+        topic = 'gate2-k36-' + self.run_id
+        self.cleanup_topics.add(topic)
+        oauth = (self.runtime.get('auth') or {}).get('oauth2') or {}
+        notes = ['premise: Kafbat idle limit %s, session maximum %s, access token %s min' % (
+            self.runtime['server']['reactive']['session']['timeout'], oauth.get('max-session-lifetime'),
+            self.env.get('KEYCLOAK_ACCESS_TOKEN_MINUTES') or '5')]
+        bad, failed, stopped = [], [], []
+        changed = {'group': False, 'disabled': False}
+        try:
+            bad.extend(self.k36_observe(admin_user, disabled_user, topic, changed, notes))
+        except Outcome as precondition:
+            stopped.append(precondition)
+        finally:
+            failed.extend(self.k36_restore(admin_user, disabled_user, topic, changed))
+            crash = sys.exc_info()[1]   # an error on its way out of the observation (a precondition stop was caught above)
+            if failed and isinstance(crash, Exception):   # not a Terminated: the SIGTERM path keeps its exception
+                raise RuntimeError('%s: %s; restore: %s' % (type(crash).__name__, crash, ', '.join(failed))) from crash
+        if stopped and not failed:
+            raise stopped[0]
+        bad.extend('%s (%s)' % (early.text, early.status) for early in stopped)
+        bad.extend('restore: ' + step for step in failed)
+        notes.append('restore FAILED: ' + ', '.join(failed) if failed else
+                     'restored: user enabled, admin group back, topic deleted, sessions closed')
+        text = '; '.join(notes)
+        if bad:
+            fail('; '.join(bad) + ' | ' + text)
+        return 'PASS', text
+
     def k25_both_groups(self):
         browser = self.sessions.get('both1') or self.session('both1')
         c = self.cluster_api()
@@ -1679,6 +2131,7 @@ class Gate:
                     ('K13', self.k13_logout_get), ('K24', self.k24_logout_post), ('K9', self.k9_id_token),
                     ('K18', self.k18_wrong_aud), ('K11', self.k11_revocation), ('K21', self.k21_backchannel),
                     ('K31', self.k31_csrf_cookie), ('K32', self.k32_error_bodies),
+                    ('K35', self.k35_support_reach), ('K36', self.k36_open_session_revocation),
                     ('K26', self.k26_group_rename), ('K22', self.k22_disabled_session)]
             for name, func in plan:
                 self.case(name, func)
