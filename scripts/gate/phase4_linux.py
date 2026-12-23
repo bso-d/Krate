@@ -259,10 +259,6 @@ def _u21b_probe_locked(grafana_port, perses_port):
                                "--remove-interface=" + HOST_LINK], root=True)
             if rc:
                 cleanup_errors.append("firewalld interface removal: " + output)
-        if owned_ns:
-            rc, output = _run(["ip", "netns", "del", NS], root=True)
-            if rc:
-                cleanup_errors.append("namespace removal: " + output)
         if owned_link:
             try:
                 link_present = _host_link_exists()
@@ -272,7 +268,22 @@ def _u21b_probe_locked(grafana_port, perses_port):
                 if link_present:
                     rc, output = _run(["ip", "link", "del", HOST_LINK], root=True)
                     if rc:
-                        cleanup_errors.append("host link removal: " + output)
+                        # Remove HOST_LINK before ip netns del so kernel async
+                        # cleanup_net() cannot race with veth peer teardown; if
+                        # deletion still returned non-zero, only fail when the
+                        # link actually remains present.
+                        try:
+                            still_present = _host_link_exists()
+                        except RuntimeError as exc:
+                            cleanup_errors.append("host link removal: " + output)
+                            cleanup_errors.append(str(exc))
+                        else:
+                            if still_present:
+                                cleanup_errors.append("host link removal: " + output)
+        if owned_ns:
+            rc, output = _run(["ip", "netns", "del", NS], root=True)
+            if rc:
+                cleanup_errors.append("namespace removal: " + output)
         rc, output = _run(["ip", "netns", "list"], root=True)
         if rc or any(line.split()[0] == NS for line in output.splitlines() if line.split()):
             cleanup_errors.append("namespace still exists or cannot be checked")
