@@ -221,7 +221,7 @@ services:
     container_name: ${MONITOR_PROJECT:-krate-monitoring}-log-discovery
     restart: unless-stopped
     mem_limit: 64m
-    cpus: 0.1
+    cpus: 0.25
     read_only: true
     network_mode: none
     cap_drop: [ALL]
@@ -239,9 +239,9 @@ services:
     healthcheck:
       test: ["CMD", "python3", "/etc/krate/fluent-bit/discovery.py", "--health"]
       interval: 5s
-      timeout: 3s
+      timeout: 10s
       retries: 3
-      start_period: 10s
+      start_period: 20s
     logging:
       driver: "json-file"
       options: { max-size: "20m", max-file: "3" }
