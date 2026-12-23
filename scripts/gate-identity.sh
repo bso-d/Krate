@@ -3104,10 +3104,13 @@ ka16_krate() { # krate ARGS…: through cap; on a checkout the CLI is pointed at
 }
 
 ka16_admin() { # TOOL ARGS…: a Kafka tool inside the first broker with the administrator's properties
-  local broker tool="$1"; shift
+  local broker tool="$1" internal_port=9092; shift
+  # EPC binds INTERNAL (SASL_PLAINTEXT) on 19092 and EXTERNAL (SASL_SSL) on 9092 (epc/docker-compose.yml:30);
+  # KRaft binds INTERNAL on 9092 (kraft/docker-compose.yml:26).
+  [[ "$EDITION" == epc ]] && internal_port=19092
   broker="$(cid "kafka-${P5_IDS[0]}")" || return $?
   [[ -n "$broker" ]] || return 1
-  p5_cap docker exec "$broker" "/opt/kafka/bin/$tool" --bootstrap-server "kafka-${P5_IDS[0]}:9092" \
+  p5_cap docker exec "$broker" "/opt/kafka/bin/$tool" --bootstrap-server "kafka-${P5_IDS[0]}:${internal_port}" \
     --command-config /mnt/shared/config/admin.properties "$@"
 }
 

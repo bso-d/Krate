@@ -209,6 +209,9 @@ try {
   // ── shot 1: the Grafana login page offers only "Krate sign-in" ──
   await page.goto(`${G}/`, { waitUntil: 'networkidle' });
   const provider = page.getByRole('link', { name: /Krate sign-in/ });
+  // Grafana 12.2 renders the OAuth provider button asynchronously after React hydrates;
+  // networkidle can settle before the link mounts in the accessibility tree.
+  await provider.first().waitFor({ state: 'visible', timeout: 30000 });
   assert(await provider.count() === 1, `the login page offers exactly one provider link, "Krate sign-in" (found ${await provider.count()})`);
   assert((await page.locator('input[type=password]').count()) === 0, 'the login page has no password field (the built-in login form is off)');
   // NEEDS-LIVE-VERIFICATION: assert no other provider button exists (lab6 counted only

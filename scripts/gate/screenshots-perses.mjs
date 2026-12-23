@@ -264,6 +264,9 @@ try {
   // asserted on the home page, paired with the Admin's presence on the same page below.
   await page.goto(`${PBASE}/projects`, { waitUntil: 'networkidle' });
   const projectLink = page.getByRole('link', { name: /krate/i }).first();
+  // Perses renders the project card list asynchronously after /projects loads; wait for
+  // the link to mount (matching the Admin home-page wait below) before counting.
+  await projectLink.waitFor({ state: 'visible', timeout: 30000 });
   assert((await projectLink.count()) === 1, "the Viewer's home page lists the krate project");
   assert((await page.getByRole('button', { name: /(add|create) project/i }).count()) === 0,
     'the Viewer\'s home page (/projects) offers no "Create Project" control');
