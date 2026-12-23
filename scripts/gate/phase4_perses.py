@@ -607,7 +607,7 @@ class Gate(Phase4Gate):
                                    % (' '.join(command), rc, (err or out).strip()[-180:]))
         log('setup: Grafana switched to realm mode without 4a seed')
 
-    def krate_locked(self, *args, timeout=300, attempts=6, gap=10):
+    def krate_locked(self, *args, timeout=300, attempts=18, gap=10):
         """Run the CLI, retrying while another concurrent row/helper holds the identity lock.
 
         Matches phase4_grafana.py:krate_locked: in slice 4b (--session-max-hours), U27 and

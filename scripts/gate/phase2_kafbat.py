@@ -2269,7 +2269,9 @@ class StubIdp:
             raise RuntimeError('stub idp: ' + err.strip()[:120])
         self.created.append(('container', self.idp))
         rc, _, err = docker('run', '-d', '--pull', 'never', '--name', self.ui, '--network', self.network,
-                            '-p', '127.0.0.1::8080', *self.labels, '-e', 'SPRING_APPLICATION_JSON',
+                            '-p', '127.0.0.1::8080', *self.labels,
+                            '-e', 'GITHUB_RELEASE_INFO_ENABLED=false',
+                            '-e', 'SPRING_APPLICATION_JSON',
                             self.gate.env['KAFKA_UI_IMAGE'], env=dict(os.environ, SPRING_APPLICATION_JSON=self.config()))
         if rc != 0:
             raise RuntimeError('stub kafbat: ' + err.strip()[:160])

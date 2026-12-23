@@ -533,7 +533,8 @@ PY
   proxy-up)
     [[ -n "$OUT" && ${#POSITIONAL[@]} -eq 0 ]] || fail "usage: proxy-up --project NAME --out DIR --image REF"
     [[ -n "$IMAGE_ARG" ]] || fail "usage: proxy-up --project NAME --out DIR --image REF (--image is required)"
-    [[ "$IMAGE_ARG" == *"@sha256:"* || "$IMAGE_ARG" == sha256:* ]] || fail "--image must contain @sha256: or be an image id sha256:..."
+    [[ "$IMAGE_ARG" == *"@sha256:"* || "$IMAGE_ARG" == sha256:* || "$IMAGE_ARG" =~ ^krate-offline/image:sha256-[0-9a-f]{64}$ ]] \
+      || fail "--image must contain @sha256:, be an image id sha256:..., or be an offline bundle ref krate-offline/image:sha256-..."
     # The refusal text distinguishes the two cases proxy-down/down tell apart: a container of
     # that name carrying the krate.gate=phase3 label (a stub-owned proxy already up; run
     # proxy-down) from one without it (left behind by something else; stub_idp.sh refuses to
