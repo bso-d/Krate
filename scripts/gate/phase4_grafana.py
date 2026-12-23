@@ -1057,8 +1057,13 @@ class Gate(Phase4Gate):
             with open(ini, encoding='utf-8') as handle:
                 if config != handle.read():
                     raise RuntimeError('running Grafana mount differs from fixture realm.ini')
-            started = datetime.datetime.fromisoformat(
-                container['State']['StartedAt'].replace('Z', '+00:00')).timestamp()
+            # Python 3.9 (RHEL/Rocky 9) only accepts 0, 3, or 6 fractional digits in
+            # fromisoformat(), while Docker RFC3339Nano emits 0..9 digits (stripping
+            # trailing zeros). Normalize any fractional seconds to 6 microsecond digits.
+            started_iso = re.sub(
+                r'\.(\d+)', lambda m: '.' + m.group(1)[:6].ljust(6, '0'),
+                container['State']['StartedAt'].replace('Z', '+00:00'), count=1)
+            started = datetime.datetime.fromisoformat(started_iso).timestamp()
             modified = os.stat(ini).st_mtime
             if modified > started:
                 raise RuntimeError('Grafana realm.ini changed after container start')

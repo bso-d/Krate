@@ -27,9 +27,10 @@ K37 probes, in order (the row takes the worst token, scripts/gate/probes.py):
   cadence_60s       the first request is within 60 s of t1 and no two requests are more than 60 s apart
   early_200         every request made before t0+M-60 s answers 200
   refused_M10_M60   the first request made at or after t1+M+10 s, no later than t1+M+60 s, is 302 to
-                    /oauth2/authorization/keycloak (the K28 contract for an anonymous caller); every refusal on the
-                    way, the one that ends the session included, is such a redirect (not a 403 or a 5xx); and no
-                    request is answered 200 after the first refusal
+                    /oauth2/authorization/keycloak (or, if it is itself the first refusal, the sso.9
+                    session-ending self-restart 302 /api/clusters with SESSION=; Max-Age=0); the first refusal
+                    is either a sign-in redirect or that self-restart, every subsequent refusal is a sign-in
+                    redirect (not a 403 or a 5xx); and no request is answered 200 after the first refusal
   ended_logged      the kafka-ui log gained the line "Ended a session that reached its maximum lifetime of PT<N>H"
                     (the refusal is the maximum's, not a restart, a logout or the idle limit)
   stays_refused     the dead SESSION cookie, sent alone 30 s later, is refused the same way
@@ -99,6 +100,14 @@ def is_login_redirect(base, sample):
     return sample[1] == 302 and location_path(base, sample[2]) == LOGIN_PATH
 
 
+def is_session_end_restart(base, sample):
+    """True for Kafbat 1.5.0-sso.9's session-ending self-restart (kafbat-ui/native-auth.patch):
+    302 back to POLL_PATH with an expired SESSION cookie (Max-Age=0) so the browser retries cleanly."""
+    return (sample[1] == 302
+            and location_path(base, sample[2]) == POLL_PATH
+            and len(sample) > 3 and bool(sample[3]))
+
+
 def judge(samples, t0, t1, max_s, base):
     """Pure decision over the polled requests: samples = [(monotonic start of the request, status, Location, ...)].
 
@@ -106,8 +115,9 @@ def judge(samples, t0, t1, max_s, base):
     request at or after t1+M+10 s or None). Separate from the polling so tests can feed synthetic times.
 
     refused_M10_M60 needs three things: the first request at or after t1+M+10 s, made no later than t1+M+60 s, is a
-    redirect to the sign-in; every refusal on the way (the one that ends the session included, which is usually an
-    earlier request) is such a redirect and not a 403 or a 5xx; and no request is answered 200 after the first
+    redirect to the sign-in (or, when it is itself the first refusal, the sso.9 session-ending self-restart with
+    SESSION=; Max-Age=0); the first refusal is either a sign-in redirect or that session-ending self-restart, every
+    subsequent refusal is a sign-in redirect and not a 403 or a 5xx; and no request is answered 200 after the first
     refusal (the session is gone, not paused)."""
     times = [sample[0] for sample in samples]
     cadence = bool(samples) and times[0] - t1 <= CADENCE_BOUND_S \
@@ -117,10 +127,15 @@ def judge(samples, t0, t1, max_s, base):
     refused = False
     if first is not None:
         refusals = [i for i, sample in enumerate(samples) if sample[1] != 200]
-        refused = (bool(refusals) and is_login_redirect(base, samples[first])
-                   and samples[first][0] - t1 <= max_s + REFUSE_UNTIL_S
-                   and all(is_login_redirect(base, samples[i]) for i in refusals)
-                   and all(samples[i][1] != 200 for i in range(refusals[0], len(samples))))
+        if refusals:
+            first_refusal_ok = (is_login_redirect(base, samples[refusals[0]])
+                                or is_session_end_restart(base, samples[refusals[0]]))
+            later_refusals_ok = all(is_login_redirect(base, samples[i]) for i in refusals[1:])
+            judged_ok = (is_login_redirect(base, samples[first])
+                         or (first == refusals[0] and is_session_end_restart(base, samples[first])))
+            refused = (first_refusal_ok and later_refusals_ok and judged_ok
+                       and samples[first][0] - t1 <= max_s + REFUSE_UNTIL_S
+                       and all(samples[i][1] != 200 for i in range(refusals[0], len(samples))))
     return [('cadence_60s', 'PASS' if cadence else 'FAIL'),
             ('early_200', 'PASS' if early else 'FAIL'),
             ('refused_M10_M60', 'PASS' if refused else 'FAIL')], first
@@ -362,6 +377,29 @@ def selftest():
     assert run(ok[:-1] + [(t1 + 3615, 500)])['refused_M10_M60'] == 'FAIL'
     ended = ok[:-2] + [(t1 + 3600, 302), (t1 + 3615, 302)]                                   # the session ends at the slot before the judged request
     assert run(ended)['refused_M10_M60'] == 'PASS'
+    # sso.9 session-ending self-restart: first refusal is 302 to POLL_PATH with SESSION=; Max-Age=0,
+    # followed by 302 to /oauth2/authorization/keycloak.
+    sso9_prefix = [(t, s, redirect if s == 302 else '', False) for t, s in ok[:-3]]
+    sso9_ok = sso9_prefix + [
+        (t1 + 3570, 302, POLL_PATH, True),
+        (t1 + 3600, 302, redirect, False),
+        (t1 + 3615, 302, redirect, False),
+    ]
+    assert dict(judge(sso9_ok, t0, t1, m, base)[0])['refused_M10_M60'] == 'PASS'
+    sso9_no_expire = sso9_prefix + [
+        (t1 + 3570, 302, POLL_PATH, False),
+        (t1 + 3600, 302, redirect, False),
+        (t1 + 3615, 302, redirect, False),
+    ]
+    assert dict(judge(sso9_no_expire, t0, t1, m, base)[0])['refused_M10_M60'] == 'FAIL'     # self-restart without expiring SESSION
+    sso9_repeat = sso9_prefix + [
+        (t1 + 3570, 302, POLL_PATH, True),
+        (t1 + 3600, 302, POLL_PATH, True),
+        (t1 + 3615, 302, redirect, False),
+    ]
+    assert dict(judge(sso9_repeat, t0, t1, m, base)[0])['refused_M10_M60'] == 'FAIL'        # only the first refusal may self-restart
+    sso9_at_first = [(t, 200, '', False) for t, _ in ok[:-1]] + [(t1 + 3615, 302, POLL_PATH, True)]
+    assert dict(judge(sso9_at_first, t0, t1, m, base)[0])['refused_M10_M60'] == 'PASS'      # session ends on the judged request itself
     assert run(ok[:-2] + [(t1 + 3600, 403), (t1 + 3615, 302)])['refused_M10_M60'] == 'FAIL'   # the request that ended it was not a redirect
     assert run(ok[:-2] + [(t1 + 3600, 500), (t1 + 3615, 302)])['refused_M10_M60'] == 'FAIL'
     assert run(ok[:-3] + [(t1 + 3570, 302), (t1 + 3600, 200), (t1 + 3615, 302)])['refused_M10_M60'] == 'FAIL'   # paused, not gone

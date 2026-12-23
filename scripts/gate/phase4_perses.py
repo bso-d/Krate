@@ -607,7 +607,63 @@ class Gate(Phase4Gate):
                                    % (' '.join(command), rc, (err or out).strip()[-180:]))
         log('setup: Grafana switched to realm mode without 4a seed')
 
-    def wait_perses_ready(self, mode, timeout=30):
+    def krate_locked(self, *args, timeout=300, attempts=6, gap=10):
+        """Run the CLI, retrying while another concurrent row/helper holds the identity lock.
+
+        Matches phase4_grafana.py:krate_locked: in slice 4b (--session-max-hours), U27 and
+        V23 run concurrently; only the single-flight identity lock contention is retried.
+        """
+        last = (1, '', '')
+        for _ in range(attempts):
+            rc, out, err = self.krate(*args, timeout=timeout)
+            if rc == 0 or 'Another krate identity command is running' not in (out + err):
+                return rc, out, err
+            last = (rc, out, err)
+            time.sleep(gap)
+        return last
+
+    def _local_rbac_ready(self, timeout_s):
+        """Verify Perses local-mode startup provisioning has populated admin RBAC.
+
+        Perses v0.54.0 serves GET / -> 200 ~2 s before startup provisioning restores
+        krate-local-admin and refreshes the in-memory RBAC cache (during which
+        GET /api/v1/globaldatasources returns HTTP 403). Mirrors monitoring/perses/seed.py.
+        """
+        password = self.mon_env_value('PERSES_ADMIN_PASSWORD')
+        if not password:
+            return True, 200, '/'
+        user = self.mon_env_value('PERSES_ADMIN_USER') or 'admin'
+        req_timeout = max(1.0, min(5.0, timeout_s))
+        try:
+            login_req = urllib.request.Request(
+                self.gateway('/api/auth/providers/native/login'), method='POST',
+                data=json.dumps({'login': user, 'password': password}).encode(),
+                headers={'Content-Type': 'application/json'})
+            with urllib.request.urlopen(login_req, context=self.tls, timeout=req_timeout) as resp:
+                token = json.load(resp).get('access_token', '')
+        except urllib.error.HTTPError as error:
+            return False, error.code, '/api/auth/providers/native/login'
+        except (OSError, ValueError):
+            return False, -1, '/api/auth/providers/native/login'
+        if not token:
+            return False, 200, '/api/auth/providers/native/login'
+        self.add_runtime_secret(token)
+        for path, allowed in (('/api/v1/projects/krate', (200,)),
+                              ('/api/v1/globaldatasources', (200, 404))):
+            try:
+                get_req = urllib.request.Request(
+                    self.gateway(path), headers={'Authorization': 'Bearer ' + token})
+                with urllib.request.urlopen(get_req, context=self.tls, timeout=req_timeout) as resp:
+                    if resp.status not in allowed:
+                        return False, resp.status, path
+            except urllib.error.HTTPError as error:
+                if error.code not in allowed:
+                    return False, error.code, path
+            except OSError:
+                return False, -1, path
+        return True, 200, '/api/v1/globaldatasources'
+
+    def wait_perses_ready(self, mode, timeout=60):
         """Wait for the observed gateway response after a local/native mode switch.
 
         The normal PersesDriver uses the gate CA, hostname verification and the
@@ -637,7 +693,12 @@ class Gate(Phase4Gate):
                 raise RuntimeError('%s readiness timed out after %ss; last HTTP %s, path %s'
                                    % (mode, timeout, last_status, last_path or '-'))
             if mode == 'local' and status == 200:
-                return
+                rbac_ok, rbac_status, rbac_path = self._local_rbac_ready(
+                    max(0.1, deadline - completed_at))
+                if rbac_ok:
+                    return
+                last_status, last_path = rbac_status, rbac_path
+                completed_at = time.monotonic()
             if (mode == 'native' and status == 302
                     and redirect.path == '/oauth2/start'
                     and not redirect.scheme and not redirect.netloc):
@@ -1071,8 +1132,8 @@ class Gate(Phase4Gate):
         if s_r != 200 or b_r.strip() != 'viewer':
             fail('p4dis initial role is not viewer: %d %s' % (s_r, b_r))
 
-        rc_dis, _, _ = self.krate('identity', 'users', 'disable', 'p4dis')
-        rc_out, _, _ = self.krate('identity', 'users', 'logout', 'p4dis')
+        rc_dis, _, _ = self.krate_locked('identity', 'users', 'disable', 'p4dis')
+        rc_out, _, _ = self.krate_locked('identity', 'users', 'logout', 'p4dis')
         if rc_dis != 0 or rc_out != 0:
             fail('identity users disable/logout failed: rc %d / %d' % (rc_dis, rc_out))
 
@@ -1124,8 +1185,8 @@ class Gate(Phase4Gate):
         # dedicated user alone does not establish the premise: enrolment itself
         # completes logins whose server-side sessions stay alive, so existing
         # sessions are revoked before the measured sign-in (the U9 stale-clear).
-        rc_add, out_add, err_add = self.krate('identity', 'users', 'add', 'p4logout', '--viewer',
-                                              '--email', 'p4logout@live4b.test', timeout=180)
+        rc_add, out_add, err_add = self.krate_locked('identity', 'users', 'add', 'p4logout', '--viewer',
+                                                     '--email', 'p4logout@live4b.test', timeout=180)
         if rc_add != 0 and 'already exists' not in (out_add + err_add):
             fail('identity users add p4logout failed (rc=%d): %s' % (rc_add, (out_add + err_add)[:160]))
         temp_pw = self.temp_password(out_add)
@@ -1140,7 +1201,7 @@ class Gate(Phase4Gate):
         kc = self.master_kcadm()
         uid = kc.user_id('p4logout')
         for attempt in ('v9-logout', 'v9-logout-retry'):
-            rc_out, _o, _e = self.krate('identity', 'users', 'logout', 'p4logout', timeout=180)
+            rc_out, _o, _e = self.krate_locked('identity', 'users', 'logout', 'p4logout', timeout=180)
             if rc_out != 0:
                 fail('stale-session clear for p4logout failed (rc=%d)' % rc_out)
             time.sleep(2)
@@ -1755,7 +1816,13 @@ for name in ("krate-viewer-111111111111111111111111", "krate-admin-2222222222222
 
         def get_json(path):
             if driver is not None:
-                status, _headers, text = driver.req(self.gateway(path))
+                deadline = time.monotonic() + 30.0
+                while True:
+                    status, _headers, text = driver.req(self.gateway(path))
+                    if status in (502, 503, 504) and time.monotonic() < deadline:
+                        time.sleep(1.0)
+                        continue
+                    break
                 if status == 404 and path in ('/api/v1/globaldatasources', '/api/v1/globalvariables'):
                     return []
                 if status != 200:
@@ -2280,7 +2347,7 @@ for name in ("krate-viewer-111111111111111111111111", "krate-admin-2222222222222
         uid = kc.user_id('p4ctrl')
         if not uid:
             return 'FAIL', 'p4ctrl realm user missing'
-        rc, _out, err = self.krate('identity', 'users', 'logout', 'p4ctrl', timeout=120)
+        rc, _out, err = self.krate_locked('identity', 'users', 'logout', 'p4ctrl', timeout=120)
         if rc != 0:
             return 'FAIL', 'p4ctrl pre-login logout failed (rc %d): %s' % (rc, err.strip()[-100:])
         if kc.get('users/%s/sessions' % uid) or []:
