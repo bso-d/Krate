@@ -49,6 +49,14 @@ def _tcp(host, port, *, foreign=False):
     return rc, output.replace("\n", " ")
 
 
+def _check_passed(rc, detail, expected, *, firewalld_active):
+    if expected == 0:
+        return rc == 0
+    if firewalld_active:
+        return rc == 1 and detail.startswith("TCP_BLOCKED ")
+    return rc == 1 and "ConnectionRefusedError" in detail
+
+
 def _primary_ipv4():
     rc, routes = _run(["ip", "-4", "route", "show", "default"])
     if rc:
@@ -209,17 +217,23 @@ def _u21b_probe_locked(grafana_port, perses_port):
             if rc:
                 raise RuntimeError("cannot mirror firewalld zone %s: %s" % (zone, output))
 
+        # Match phase4_w3.sh (lab8 N11a / W5): when firewalld is active and its
+        # primary zone is mirrored onto HOST_LINK, the [::] docker-proxy path is
+        # filtered (ipv6_control is blocked rather than open), and host-INPUT
+        # rejects on loopback-only ports surface as ICMP host/admin-prohibited
+        # (EHOSTUNREACH/EACCES/EPERM -> TCP_BLOCKED in phase4_w3.py) rather than
+        # bare TCP RST (ConnectionRefusedError).
+        ipv6_control_expected = 1 if zone_assigned else 0
         linklocal = _linklocal()
         for label, host, port, expected in (
                 ("ipv4_control", HOST_IP, perses_port, 0),
                 ("ipv4_primary_control", primary_ip, perses_port, 0),
-                ("ipv6_control", linklocal + "%" + NET_LINK, perses_port, 0),
+                ("ipv6_control", linklocal + "%" + NET_LINK, perses_port, ipv6_control_expected),
                 ("ipv4_veth", HOST_IP, grafana_port, 1),
                 ("ipv4_primary", primary_ip, grafana_port, 1),
                 ("ipv6_linklocal", linklocal + "%" + NET_LINK, grafana_port, 1)):
             rc, detail = _tcp(host, port, foreign=True)
-            passed = (rc == expected if expected == 0 else
-                      rc == 1 and "ConnectionRefusedError" in detail)
+            passed = _check_passed(rc, detail, expected, firewalld_active=zone_assigned)
             checks.append("%s=%s(%s)" % (label, "PASS" if passed else "FAIL", detail))
         if any("=FAIL(" in check for check in checks):
             raise RuntimeError("one or more foreign-source TCP checks failed")

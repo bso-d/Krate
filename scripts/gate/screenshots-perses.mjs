@@ -56,6 +56,7 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((acc, v, i, arr) =>
 }, []));
 const HOST = args.host || 'localhost';
 const PBASE = (args['perses-base'] || `https://${HOST}:3443`).replace(/\/$/, '');
+const PBASE_ORIGIN = new URL(PBASE).origin;
 // --base is the public realm origin; its port can differ from the Perses gateway.
 const BASE = (args.base || `https://${HOST}`).replace(/\/$/, '');
 const OUT = args.out || '/out';
@@ -196,13 +197,20 @@ async function openPersesAtKeycloak(page) {
 // provider button ("Sign in with Krate sign-in"); clicking it runs the Perses OIDC
 // login (silent, on the existing Keycloak SSO session) and lands on the Perses home.
 async function persesSignIn(page) {
-  await page.waitForLoadState('networkidle');
-  const provider = page.getByRole('button', { name: /Sign in with/i });
-  if (page.url().includes('/sign-in') && (await provider.count())) {
-    await provider.first().click();
-    await page.waitForURL((u) => !u.toString().includes('/sign-in'), { timeout: 30000 });
-    await page.waitForLoadState('networkidle');
+  // Wait for the Keycloak TOTP submit to finish the gateway callback and reach Perses.
+  await page.waitForURL((u) => u.origin === PBASE_ORIGIN && !u.pathname.startsWith('/oauth2/') && !u.pathname.startsWith('/identity/'), { timeout: 30000 });
+  const provider = page.getByRole('button', { name: /Sign in with/i }).first();
+  const projectLink = page.getByRole('link', { name: /krate/i }).first();
+  // Perses's SPA loads `/` and asynchronously redirects to `/sign-in` when no native
+  // session exists yet; wait until either the provider button or the signed-in home
+  // renders rather than checking the page URL immediately after networkidle.
+  await provider.or(projectLink).first().waitFor({ state: 'visible', timeout: 30000 });
+  if (await provider.isVisible()) {
+    await provider.click();
+    await page.waitForURL((u) => u.origin === PBASE_ORIGIN && !u.pathname.includes('/sign-in') && !u.pathname.startsWith('/oauth2/') && !u.pathname.startsWith('/identity/'), { timeout: 30000 });
+    await projectLink.waitFor({ state: 'visible', timeout: 30000 });
   }
+  await page.waitForLoadState('networkidle');
   assert(!page.url().includes('/sign-in') && !page.url().includes('/identity/'),
     `signed in to Perses (${page.url().split(/[?#]/)[0]})`);
 }
@@ -353,6 +361,7 @@ try {
   page = await ctx.newPage();
   await openPersesAtKeycloak(page);
   await keycloakLogin(page, NOGROUP, NOGROUP_PW, NOGROUP_TOTP);
+  await page.waitForURL((u) => u.origin === PBASE_ORIGIN, { timeout: 30000 });
   await page.waitForLoadState('networkidle');
   // V4: refused at /oauth2/callback with no Perses cookie set.
   // NEEDS-LIVE-VERIFICATION: the refusal page's exact content (oauth2-proxy's 403
