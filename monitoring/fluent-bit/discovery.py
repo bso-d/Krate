@@ -1,13 +1,87 @@
 #!/usr/bin/env python3
 """Expose only selected Docker log files to tail, without reading their payload."""
-import argparse
 import json
 import os
+import sys
+import time
+
+DEFAULT_SOURCES = '/sources'
+DEFAULT_GENERATION_FILE = '/run/krate/discovery-generation'
+
+
+def check_health(sources, generation_file):
+    """Return 0 when the current process published a fresh readiness receipt."""
+    try:
+        with open(generation_file, encoding='utf-8') as stream:
+            generation = stream.read()
+        with open(os.path.join(str(sources), '.ready'), encoding='utf-8') as stream:
+            ready = json.load(stream)
+        if not isinstance(ready, dict):
+            return 1
+        updated = ready['updated']
+        if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+            return 1
+        age = time.time() - updated
+        return 0 if generation and ready.get('generation') == generation and 0 <= age <= 20 else 1
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return 1
+
+
+def _try_fast_health(argv):
+    """Handle --health before importing argparse, pathlib, signal, and uuid.
+
+    Under a tight container CPU quota with PYTHONDONTWRITEBYTECODE=1, skipping
+    those stdlib imports keeps the Docker healthcheck well under its timeout.
+    Any unrecognized or ambiguous option falls through to argparse in main().
+    """
+    if '--health' not in argv:
+        return None
+    sources = DEFAULT_SOURCES
+    generation_file = DEFAULT_GENERATION_FILE
+    value_flags = ('--docker-root', '--sources', '--generation-file')
+    idx = 0
+    count = len(argv)
+    while idx < count:
+        arg = argv[idx]
+        if arg == '--health':
+            idx += 1
+            continue
+        if arg in value_flags:
+            if idx + 1 >= count or argv[idx + 1].startswith('-'):
+                return None
+            val = argv[idx + 1]
+            if arg == '--sources':
+                sources = val
+            elif arg == '--generation-file':
+                generation_file = val
+            idx += 2
+            continue
+        matched = False
+        for flag in value_flags:
+            prefix = flag + '='
+            if arg.startswith(prefix):
+                val = arg[len(prefix):]
+                if flag == '--sources':
+                    sources = val
+                elif flag == '--generation-file':
+                    generation_file = val
+                matched = True
+                break
+        if not matched:
+            return None
+        idx += 1
+    return check_health(sources, generation_file)
+
+
+if __name__ == '__main__':
+    _fast_rc = _try_fast_health(sys.argv[1:])
+    if _fast_rc is not None:
+        raise SystemExit(_fast_rc)
+
+import argparse
 from pathlib import Path
 import re
 import signal
-import sys
-import time
 import uuid
 
 CONTAINER_ID = re.compile(r'[a-f0-9]{64}')
@@ -95,8 +169,8 @@ def refresh(docker_root, sources, excluded, generation=None, clean_receipt=True)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--docker-root', type=Path, default=Path('/var/lib/docker/containers'))
-    parser.add_argument('--sources', type=Path, default=Path('/sources'))
-    parser.add_argument('--generation-file', type=Path, default=Path('/run/krate/discovery-generation'))
+    parser.add_argument('--sources', type=Path, default=Path(DEFAULT_SOURCES))
+    parser.add_argument('--generation-file', type=Path, default=Path(DEFAULT_GENERATION_FILE))
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--health', action='store_true')
     parser.add_argument('--interval', type=float, default=5.0)
@@ -105,13 +179,7 @@ def main():
     parser.add_argument('--max-error-cycles', type=int, default=12)
     args = parser.parse_args()
     if args.health:
-        try:
-            generation = args.generation_file.read_text()
-            ready = json.loads((args.sources / '.ready').read_text())
-            age = time.time() - ready['updated']
-            return 0 if generation and ready.get('generation') == generation and 0 <= age <= 20 else 1
-        except (OSError, ValueError, KeyError, TypeError):
-            return 1
+        return check_health(args.sources, args.generation_file)
     excluded = set(os.getenv('KRATE_EXCLUDED_CONTAINERS', '').split(','))
     running = True
 

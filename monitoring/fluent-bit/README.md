@@ -12,7 +12,7 @@ symlinks for names beginning `krate-` or `epc-` in the dedicated sources volume.
 Fluent Bit tails that allowlist, so unrelated containers' log payloads never
 enter Docker fragment decoding, Java assembly, offsets or filesystem buffering.
 The helper never opens log payloads. It has no network, a read-only root filesystem
-and a separate 64 MiB/0.1 CPU budget. `krate monitor up` starts the collector
+and a separate 64 MiB/0.25 CPU budget. `krate monitor up` starts the collector
 only after a clean initial discovery scan. After a Docker daemon restart or host
 reboot the restart policy starts both without that ordering; the collector then
 tails the sources kept in the volume, which still point at the same container
