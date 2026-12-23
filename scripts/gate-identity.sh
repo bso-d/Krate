@@ -3919,7 +3919,7 @@ finish() {
   # Redact and publish: the secret values go to python through the 0600 list, never through a
   # shell expression; the raw log stays (0600) when the redacted copy could not be written.
   if python3 -I - "$RAW" "$OUT/run.log" "$RECEIPT" "$OUT/screenshots/manifest.json" "$SECRETS_FILE" <<'PYEOF'
-import os, sys
+import os, sys, tempfile
 raw, out, receipt, manifest, secrets_path = sys.argv[1:6]
 secrets = sorted({line.rstrip('\n') for line in open(secrets_path, encoding='utf-8', errors='replace') if line.strip()}, key=len, reverse=True)
 def redact(text):
@@ -3931,7 +3931,19 @@ open(out, 'w', encoding='utf-8').write(data)
 for path in (receipt, manifest):
     if os.path.isfile(path):
         text = open(path, encoding='utf-8', errors='replace').read()
-        open(path, 'w', encoding='utf-8').write(redact(text))
+        redacted = redact(text)
+        if redacted != text:
+            parent = os.path.dirname(os.path.abspath(path))
+            fd, tmp = tempfile.mkstemp(prefix='.redact-', dir=parent)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    handle.write(redacted)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, path)
+            except Exception:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
 sys.exit(0)
 PYEOF
   then

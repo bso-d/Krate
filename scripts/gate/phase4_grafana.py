@@ -923,7 +923,7 @@ class Gate(Phase4Gate):
         return [w for w in (summary or {}).get('websockets') or []
                 if contains in (w.get('url') or '') and (w.get('framesIn') or 0) > 0]
 
-    def krate_locked(self, *args, timeout=300, attempts=6, gap=10):
+    def krate_locked(self, *args, timeout=300, attempts=18, gap=10):
         """Run the CLI, retrying while another timed row holds the identity
         lock. Timed rows (U9/U10/U11/...) run concurrently, so a logout or
         disable can land while a sibling's mutating CLI command still holds
